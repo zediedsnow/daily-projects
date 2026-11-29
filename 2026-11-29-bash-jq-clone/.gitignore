@@ -1,0 +1,6 @@
+# scratch output from the differential test scripts
+*.out
+f.txt
+g.txt
+h.txt
+cases-*.txt

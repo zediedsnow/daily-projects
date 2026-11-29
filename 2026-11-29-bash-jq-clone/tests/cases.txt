@@ -1,0 +1,219 @@
+# curated jq 1.7 semantics probes
+"<&>'\"" | @html
+"aGVsbG8=" | @base64d
+@base64 "x\(1+1)y\("é")"
+input_filename, ([1,2]|add), ([]|add), (["a","b"]|join("-")), ([1,null,"a"]|join(","))
+[{"a":[1,{"b":2}]} | tostream]
+{"b":2,"a":1} | keys, keys_unsorted
+[1,[2]] | getpath([1,0]), setpath([1,0]; 9), delpaths([[1,0],[0]])
+[1,2,3,4] | del(.[1,2]), del(.[] | select(. > 2))
+[range(5)], [range(2;10;3)], [range(5;0;-2)], ([range(0;1;0)] | length)
+[range(0,1;3,4)]
+[1,2] | first, last, [first(1,2)], [last(1,2)], [nth(1; 1,2,3)], (try first(empty) catch "x")
+1 as $x | 2 as $y | [$x,$y]
+[[1,2],[3]] | .[] as [$a,$b] | {$a,$b}
+{"a":1,"b":{"c":3}} | . as {a:$x, b:{c:$y}} | [$x,$y]
+{"a":1} | . as {$a} | $a
+def f(x): x * 2; f(3), (def g($a; $b): $a + $b; g(1,2; 10,20))
+def fac: if . <= 1 then 1 else . * (. - 1 | fac) end; [range(1;8) | fac]
+[1,[2]] | walk(if type == "number" then .+1 else . end)
+[[1,2],[3,4]] | [combinations], transpose
+label $f | 1, 2, break $f, 3
+[label $f | range(10) | ., (select(. == 3) | break $f)]
+"abc" | ascii_upcase, ("ÀbC" | ascii_downcase)
+[1,2] | contains([1]), ("foobar" | contains("bar")), ({a:[1,2],b:1} | contains({a:[1]})), (try (1 | contains("a")) catch .)
+[1,null,2] | map(values), (.[] |= (. // 0)), (.[1] //= 7)
+{} | .a += 1, .a -= 1, .a *= 2, (try (.a /= 2) catch .), (.a |= . + 1)
+[1,2] | (.[] += 10), (.[0] = (5,6))
+[3,[1],"a",{"a":1},null,true,false,{"a":0},{"b":0},[0,1]] | sort
+{} | .["a","b"] = 1
+[paths(type == "number")]
+{"a":[1,2]} | [leaf_paths], [paths]
+"x" | tojson | fromjson
+65 | [.] | implode
+try error("\(1+1)") catch .
+{"a":"x"} | {(.a): 1, "b\(.a)": 2, a}
+[1,2,3] | IN(.[]; 2, 3)
+[1,[2,3]] | getpath([1,1]) |= . * 10
+[[1,2],[3,4]] | .[0][1:] = ["a","b"]
+[{"name":"a","value":1},{"k":"b","v":2},{"key":null,"value":3},{"key":false},{"key":1,"value":2}] | from_entries
+{"a":1,"b":2} | map_values(. * 10), map(. + 1)
+[1,2,3] | any, all, any(. > 2), all(. > 0), ([] | any, all)
+isempty(empty), isempty(1, error("x"))
+[1,[2]] | tostring, (1.50|tostring), ("1.50"|tonumber), (try ("0x"|tonumber) catch "err"), (try (" 12 " | tonumber) catch .)
+[10,2,33] | min, max, (sort | reverse), (null|reverse), (try ("abc" | reverse) catch .)
+"a" < "b", [] < {}, null < false, {"a":1} < {"a":2}, {"a":2} < {"b":1}, [1,2] < [1,2,0]
+1 == 1.0, "1" == 1, [1] == [1.00]
+@json "v=\([1,"a"])", @sh "echo \("a b")", @csv "\([1,"a"])"
+try ({} | .[0]) catch ., try (1 | .["a"]) catch ., try (true|.[0]) catch ., try ("a"|.["x"]) catch .
+"abc" * -1, ("abc" * 1.5), ("" * 3)
+[.[]?] , (null | [.[]?])
+try ([1,2] | .[1.7]) catch ., ([1,2,3] | .[1.2:2.5])
+[1,2,3][1], "abc"[1:], {"a":1}["a"]
+try ("a" | test("a")) catch .
+[1,2,3] as [$a] | $a
+. as [$a] | $a
+try ({} | . as [$a] | $a) catch .
+{"a":1} | with_entries(select(.value > 5))
+[3,2,1] | sort_by(-.), sort_by(.; -.)
+"a-b_c" | ascii_downcase | split("-")
+[1,2,3] | .[1:] = 5
+try ([1,2,3] | .[1:] = 5) catch .
+{"a":[1,2,3]} | .a[1:] |= map(. * 2)
+[1,2,3] | del(.[0:2])
+[1,2,3] | to_entries | map(select(.key != 1)) | from_entries
+try ([] | from_entries | tojson) catch .
+{"a":{"b":[1,{"c":2}]}} | [paths], [paths(..)]
+@text, @json
+tostring
+[1,2] | tostring
+"\u0000x" | length
+"a\u0001\u007f\u0080" | tojson
+[1, 1.0, 1.5, 100, -3] | unique
+[{"a":1,"b":2},{"a":1}] | unique, group_by(.a)
+{"a":null} | .a // "d", (.b // empty // 3)
+(1,null,2) // 3
+[(null,false) // (4,5)]
+[error("x") // 1]
+[(1, error("x"), 2) // 3]
+try (error("x") // error("y")) catch .
+[.[]?] | length
+[limit(3; 1,2,3,4,error("x"))]
+first(1, error("x"))
+{"a":[{"b":1},{"b":2}]} | [.a[].b] , (.a | map(.b) | add)
+"x" as $x | {$x, "y": $x}
+[1,[2,[3]]] | [..|numbers]
+[1,[2,[3]]] | [recurse(if type == "array" then .[] else empty end)]
+2 | [recurse(. * .; . < 100)]
+[1,2,3] | reduce .[] as $x (0; . + $x)
+[1,2,3] | foreach .[] as $x (0; . + $x)
+{"a":1} | to_entries[] | "\(.key)=\(.value)"
+"\("a" + "b")"
+"\(1+2)" | length
+"abc" | explode | map(. + 1) | implode
+"a b" | @uri, @sh, @base64, (@base64 | @base64d)
+[1,[2,3],{"a":4}] | flatten
+try ([1] | flatten(-1)) catch .
+{"user":"x","titles":["a","b"]} | {user, title: .titles[]}
+[1,2,3] | .[1] |= empty
+{"a":1,"b":2} | with_entries(.key |= ascii_upcase)
+{"a":1,"b":2} | del(.a), delpaths([["a"],["b"]]), to_entries[0]
+[[1,2],[3,4]] | map(add), add, (.[0] + .[1])
+10 / 3, 1 / 3, 2/3, 7/3, 22/7, 0.1+0.2, 1e300*1e300, -7/2
+getpath(["a"]) = 1
+[3,1,2] | sort_by(.) | first
+$ENV | type
+"x" | ltrimstr("x") | length
+{"a":"b"} | to_entries | map("\(.key):\(.value)") | join(",")
+[1,2,3] | min_by(-.), max_by(-.)
+[[1,"b"],[1,"a"]] | sort, sort_by(.[0]), group_by(.[0])
+{"a":1} | has("a") and has("b")
+[true, false, null, 0, ""] | map(not)
+[1,2] | if .[0] == 1 then "one" elif .[0] == 2 then "two" else "many" end
+if empty then 1 else 2 end
+[if (true,false) then 1 else 2 end]
+if true then 1 end
+try error({"a":1}) catch .a
+error("x") | 1
+.a.b.c
+[.[] | .a?]
+1 | [.[]?, .a?, .[0]?]
+[1,2] | .[0:1] , .[:1], .[1:], .[5:], .[-5:]
+"abcdef" | .[2:4], .[-2:], .[10:]
+[1,2,3,4,5] | .[2:4] |= map(. * 10)
+[1,2,3,4,5] | del(.[2:4])
+[1,2,3,4,5] | to_entries | map(.value) | .[1:-1]
+{"a":[1,2]} | .a += [3]
+{"a":1} * {"a":{"b":2}}
+{"a":{"b":2}} * {"a":1}
+4 as $x | [range($x)] | map(. * $x) | add
+def addvalue(f): f as $x | map(. + $x); [[1,2],[10,20]] | addvalue(.[0])
+def f: def g: 3; g * 2; f
+def f(g): [g, g]; f(1, 2)
+def ack(m; n): if m == 0 then n + 1 elif n == 0 then ack(m - 1; 1) else ack(m - 1; ack(m; n - 1)) end; ack(2; 3)
+"1,2" | split(",") | map(tonumber) | add
+@base32 "x"
+"ab" | @base32
+"MFRA====" | @base32d
+"abc" | test("B"; "i"), test("b"; "x")
+[.[] | tostring]
+getpath([])
+try getpath(["a"]) catch .
+"a" | getpath([])
+[1] | setpath([]; 5)
+try ([1] | setpath(["a"]; 5)) catch .
+try ({} | setpath([0]; 5)) catch .
+null | setpath([0, "a"]; 1)
+null | delpaths([["a"]]), ([1,2,3] | delpaths([[5]])), ({"a":1} | delpaths([["b"]]))
+try ([1,2,3] | delpaths([["a"]])) catch .
+try (1 | delpaths([["a"]])) catch .
+[1,2,3] | delpaths([[-1]])
+{"a":[1,2,3]} | del(.a[0,2])
+{"a":[1,2,3]} | del(.a[])
+[[0,1],[1,0]] | map(min), map(max)
+"x" | ascii_downcase | ascii_upcase
+[3, 3.0, 3.00] | unique
+[0.1, 1e-1, 0.10] | unique, (.[0] == .[1])
+1e1000
+[1e1000] | .[0] + 0
+-1e1000
+1.000000000000000000001 + 0
+100000000000000000000 + 1
+[9007199254740993] | .[0], (.[0] + 0)
+3 | . as $x | ($x | tostring) + "!"
+# regular expressions (POSIX ERE underneath; Oniguruma-style \d and named groups translated)
+"test 123 abc 45" | [match("[0-9]+"; "g") | .offset, .length, .string]
+"foo bar foo" | [match("(?<x>fo)(o)"; "g")]
+"abc" | [match("(x)?b")]
+"aXbXc" | sub("X"; "-"), gsub("X"; "-"), [scan("[a-c]")], split("X"; null), [splits("X")], capture("(?<l>[a-z])X")
+"ab12" | test("\\d"), [scan("\\w")], [scan("\\d+")]
+"a-b" | gsub("(?<c>[a-z])"; "<\(.c)>")
+"abc" | [match(""; "g") | .offset]
+"AbC" | test("abc"; "i"), test("abc")
+"héllo wörld" | [match("l+"; "g") | [.offset, .length]], sub("ö"; "o")
+try ("a" | test(1)) catch ., try (1 | test("a")) catch .
+"a,b, c" | split(", *"; null)
+"2024-01-15" | capture("(?<y>\\d{4})-(?<m>\\d{2})-(?<d>\\d{2})")
+"The Quick Brown" | [scan("[A-Z]")] | join("")
+"aaa" | gsub("a"; "bb")
+"x1y22z333" | [scan("[0-9]+") | tonumber] | add
+# infinite generators stop early
+first(range(1e9))
+[limit(5; range(1e9))]
+[limit(3; 1 | recurse(. + 1))]
+isempty(range(1e9))
+any(range(1e9); . > 100)
+nth(5; range(1e9))
+[limit(3; range(1e9) | select(. % 7 == 0))]
+label $out | foreach range(1e9) as $i (0; . + $i; if . > 10 then ., break $out else empty end)
+[label $f | range(1e9) as $x | if $x > 5 then break $f else $x end]
+first(range(1e9) as $x | $x * 2 | select(. > 50))
+# ordering and collation keys
+[3,1,2,-1,-1.5,-10,0,-0,1e3,100,[1],[1,2],[],"b","a","ab","",null,true,false,[[0]],[-1]] | sort
+[{"a":1},{"a":-2},{"a":"x"},{"a":[1]}] | sort_by(.a), group_by(.a|type)
+[0.1,0.10,1e-1,-0.1,-1e-1,1,-1,12,-12,123,-123,1.5,-1.5] | sort, unique, sort_by(-.)
+[-3,-1.5,-10,-0.001,-100,5,-2e5] | sort, sort_by(-.), min, max
+["a\u0001b","a","a\u0001","a\u0002"] | sort
+[{"b":1,"a":2},{"a":2},{"a":1,"c":0}] | sort, unique_by(.a), min_by(.a), max_by(.a)
+# dates
+1700000000 | gmtime, todate, (gmtime | mktime), strftime("%Y-%m-%d %H:%M:%S %a %j")
+"2015-03-05T23:51:47Z" | fromdate, (fromdate | todate)
+[0, 951782400, 4102444800] | map(todate)
+# IEEE-754 doubles
+10 / 3, 1 / 3, 2/3, 7/3, 22/7, 0.1+0.2, 1e300*1e300, -7/2
+1.5 * 3, 0.1 * 3, 1e-7 * 1, 2.5e10 / 7, 123456789.123 - 0.123, 1e22 + 1, 5e-324 * 1, 4.9e-324 / 2
+[2, 3, 0.5, 1e10, 1e-10, 2e-308] | map(sqrt)
+[range(0; 1; 0.1)]
+1e16+1, 123456789012345678+1, 0.1+0.7, 3.3*3, 1/7*7, 2/3*3
+[.1, .2, .3] | add, (map(. * 3) | add / length)
+# regressions found by the fuzzer
+null	"x" as $x | has([foreach (.[]?) as $x (first(del(..|select(type=="number"))); [$x, .]; length)])
+[]	"x" as $x | indices(try [.[]? | (. as [$a, $b] | [$b, $a])] catch .)
+{"a": "1", "é": []}	"x" as $x | join(."a b")
+-8	1 as $x | ([([.[]?] | transpose? as $x | [[1e-07, "-2", false, false]])] % reduce (.[]?, [range(4)]) as $x (0; . + ($x|length)))
+null	1 as $x | (select(has(walk(if type == "number" then . + 1 else . end))) | (inside((.[0] // ."é")) | setpath(["a", -1]; walk(if type == "number" then . + 1 else . end))))
+{"a b": {"a b": [null, "1"], "c": true, "a": []}, "a": -9, "b": 12}	"x" as $x | [.[]?] | transpose?[-1][1]
+{"k": [{"é": -2, "c": true}, {}, "a\"q", []]}	"x" as $x | transpose
+["a",[1]] | try join(",") catch .
+[1,true,null,"x",1.50] | join("-"), (["a","b"] | join(null))
+{"a":[1,2],"b":[3]} | transpose, ([[]] | transpose), ([] | transpose)

@@ -1,0 +1,2658 @@
+#!/usr/bin/env bash
+# sift — a jq-compatible JSON processor written in pure Bash 5.
+#
+# No external commands are ever executed: the JSON parser, the jq-language
+# lexer/parser, the evaluator (generators, backtracking, path expressions,
+# closures, labels), decimal arithmetic and every builtin are plain Bash.
+# Run it with PATH= to prove it:   PATH= ./sift '.a' <<< '{"a":1}'
+#
+# Layout of this file
+#   1. heap        – immutable JSON values stored in parallel Bash arrays
+#   2. numbers     – jq 1.7 literal canonicalisation + decimal arithmetic
+#   3. strings     – UTF-8 aware length/slicing/explode/implode, escaping
+#   4. json        – streaming parser and pretty/compact serialiser
+#   5. lexer/parser– recursive-descent parser for the jq language → AST
+#   6. evaluator   – generator semantics via an output stack
+#   7. builtins    – native builtins + a prelude written in jq itself
+#   8. cli         – jq-compatible command line
+
+LC_ALL=C
+TZ=UTC0
+shopt -s extglob
+shopt -u patsub_replacement 2>/dev/null
+set -f
+
+SIFT_VERSION=1.0
+
+# ════════════════════════════════════════════════════════════════════
+# 1. HEAP
+#   Every JSON value is an integer id.  T[id] is its type:
+#     N null  F false  B true  n number  s string  a array  o object
+#   V[id]  scalar payload (number text / string bytes)
+#   L[id]  length of an array/object
+#   C[id:i] i-th element (array) or value (object)
+#   K[id:i] i-th key of an object, KI[id:key] its index (insertion order)
+#   Values are never mutated once published, so sharing is free.
+# ════════════════════════════════════════════════════════════════════
+declare -a T=(N F B) V=() L=()
+declare -A C=() K=() KI=() SKI=()
+declare -A TORD=([N]=0 [F]=1 [B]=2 [n]=3 [s]=4 [a]=5 [o]=6)
+NH=3
+R=
+
+mk_num() { T[NH]=n; V[NH]=$1; R=$NH; ((NH++)); }
+mk_str() { T[NH]=s; V[NH]=$1; R=$NH; ((NH++)); }
+mk_arr() { local id=$NH i=0 x; ((NH++)); T[id]=a; L[id]=$#; for x; do C[$id:$i]=$x; ((i++)); done; R=$id; }
+obj_new() { T[NH]=o; L[NH]=0; R=$NH; ((NH++)); }
+obj_put() {   # obj key val — only used while an object is still private
+  local i=${KI["$1:$2"]}
+  if [[ -n $i ]]; then C[$1:$i]=$3
+  else i=${L[$1]}; K[$1:$i]=$2; C[$1:$i]=$3; KI["$1:$2"]=$i; L[$1]=$((i+1)); fi
+}
+obj_copy() {
+  obj_new; local d=$R s=$1 i n=${L[$1]} k
+  for ((i=0; i<n; i++)); do k=${K[$s:$i]}; K[$d:$i]=$k; C[$d:$i]=${C[$s:$i]}; KI["$d:$k"]=$i; done
+  L[d]=$n; R=$d
+}
+arr_items() {  # arr → AR (bash array of element ids)
+  local id=$1 i n=${L[$1]}; AR=()
+  for ((i=0; i<n; i++)); do AR[i]=${C[$id:$i]}; done
+}
+mk_bool() { if (($1)); then R=2; else R=1; fi; }
+tname() {
+  case ${T[$1]} in N) R=null;; F|B) R=boolean;; n) R=number;; s) R=string;; a) R=array;; o) R=object;; esac
+}
+desc() {      # "type (truncated-json)" as used in jq error messages
+  local t; tname "$1"; t=$R; tojson "$1"
+  ((${#R} > 14)) && R=${R:0:11}...
+  R="$t ($R)"
+}
+raise() { mk_str "$1"; ERR=$R; ERRK=e; return 1; }
+
+zeros() { printf -v ZS '%*s' "$1" ''; ZS=${ZS// /0}; }
+
+# ════════════════════════════════════════════════════════════════════
+# 2. NUMBERS
+#   jq 1.7 keeps number *literals* verbatim (canonicalised like decNumber:
+#   1.50 → 1.50, 1e2 → 1E+2) until arithmetic touches them; results are
+#   printed like a double (17 significant digits, 1e+17 style).  sift does
+#   the arithmetic on exact decimals held in digit strings, rounding each
+#   result to 17 significant digits.
+# ════════════════════════════════════════════════════════════════════
+RE_INT='^-?(0|[1-9][0-9]*)$'
+RE_JNUM='^(-?)([0-9]*)(\.([0-9]*))?([eE]([-+]?)([0-9]+))?$'
+
+numcanon() {   # literal text → canonical literal (decNumber to-sci-string)
+  if [[ $1 =~ $RE_INT ]]; then R=$1; return; fi
+  [[ $1 =~ $RE_JNUM ]] || { R=$1; return; }
+  local s=${BASH_REMATCH[1]} ip=${BASH_REMATCH[2]} fp=${BASH_REMATCH[4]} es=${BASH_REMATCH[6]} ev=${BASH_REMATCH[7]:-0}
+  local c=$ip$fp; c=${c##+(0)}; [[ -z $c ]] && c=0
+  ev=$((10#$ev)); [[ $es == - ]] && ev=$((-ev))
+  local e=$((ev - ${#fp})) n=${#c}; local adj=$((e + n - 1))
+  if ((e <= 0 && adj >= -6)); then
+    if ((e == 0)); then R=$c
+    else local k=$((-e))
+      if ((n > k)); then R=${c:0:n-k}.${c:n-k}; else zeros $((k-n)); R=0.$ZS$c; fi
+    fi
+  else
+    R=${c:0:1}; ((n > 1)) && R+=.${c:1}
+    if ((adj >= 0)); then R+=E+$adj; else R+=E$adj; fi
+  fi
+  R=$s$R
+}
+
+dparse() {     # number text → DS sign, DD digits (normalised), DE exponent
+  [[ $1 =~ $RE_JNUM ]] || { DS=; DD=0; DE=0; return; }
+  DS=${BASH_REMATCH[1]}; local ip=${BASH_REMATCH[2]} fp=${BASH_REMATCH[4]} es=${BASH_REMATCH[6]} ev=${BASH_REMATCH[7]:-0}
+  local d=$ip$fp; d=${d##+(0)}
+  if [[ -z $d ]]; then DD=0; DE=0; return; fi
+  ev=$((10#$ev)); [[ $es == - ]] && ev=$((-ev))
+  local t=${d%%+(0)}
+  DE=$((ev - ${#fp} + ${#d} - ${#t})); DD=$t
+}
+dround() {     # round DD to 17 significant digits
+  ((${#DD} <= 17)) && return
+  local cut=$((${#DD} - 17)) h=${DD:0:17} nx=${DD:17:1}
+  DE=$((DE + cut))
+  if ((nx >= 5)); then h=$((10#$h + 1)); if ((${#h} > 17)); then h=${h:0:17}; ((DE++)); fi; fi
+  local t=${h%%+(0)}; DE=$((DE + ${#h} - ${#t})); DD=$t
+}
+fmt_comp() {   # sign digits exp → text printed the way jq prints a double
+  local s=$1 d=$2 e=$3
+  d=${d##+(0)}; if [[ -z $d ]]; then R=${s}0; return; fi
+  DD=$d DE=$e; dround; d=$DD e=$DE
+  local t=${d%%+(0)}; e=$((e + ${#d} - ${#t})); d=$t
+  local n=${#d} dp; dp=$((n + e))
+  if ((dp > 309)) || ((dp == 309 && 10#${d}${ZS17:0:17-n} > 17976931348623157)); then R=${s}1.7976931348623157e+308; return; fi
+  if ((dp < -323)); then R=${s}0; return; fi
+  if ((dp <= -4 || dp > n + 15)); then
+    local x=$((dp - 1)) m=${d:0:1} xs=+
+    ((n > 1)) && m+=.${d:1}
+    ((x < 0)) && { xs=-; x=$((-x)); }
+    ((x < 10)) && x=0$x
+    R=$s${m}e$xs$x
+  elif ((dp <= 0)); then zeros $((-dp)); R=${s}0.$ZS$d
+  elif ((dp >= n)); then zeros $((dp - n)); R=$s$d$ZS
+  else R=$s${d:0:dp}.${d:dp}; fi
+}
+ZS17=00000000000000000
+
+fmt_int() {    # bash integer → number text (rounded to a double beyond 2^53)
+  if (($1 >= -P53 && $1 <= P53)); then R=$1
+  else local x=$1 s=0; ((x < 0)) && { s=1; x=${x#-}; }; dbl_round $s $x 0; dbl_text $FS $FM $FE; fi
+}
+
+
+# --- IEEE-754 binary64, emulated -------------------------------------
+#   A double is (sign 0/1, mantissa M, exponent E) with value M·2^E;
+#   normal M is in [2^52, 2^53), M = -1 encodes infinity.  Operations keep
+#   3 guard bits + a sticky bit in 64-bit integers and round half-to-even,
+#   exactly like the hardware.  Decimal → double uses exact big rationals;
+#   double → text finds the shortest digit string that rounds back.
+P52=4503599627370496 P53=9007199254740992
+declare -A DBLC=() POW5=([0]=1) POW2=([0]=1)
+bitlen() {
+  local x=$1 n=0
+  ((x >> 32)) && { x=$((x >> 32)); n=32; }; ((x >> 16)) && { x=$((x >> 16)); n=$((n + 16)); }
+  ((x >> 8)) && { x=$((x >> 8)); n=$((n + 8)); }; ((x >> 4)) && { x=$((x >> 4)); n=$((n + 4)); }
+  ((x >> 2)) && { x=$((x >> 2)); n=$((n + 2)); }; ((x >> 1)) && { x=$((x >> 1)); n=$((n + 1)); }
+  R=$((n + x))
+}
+bitlen_str() {
+  if ((${#1} <= 18)); then bitlen $((10#$1)); return; fi
+  bitlen $((10#${1:0:15})); R=$(( R + (${#1} - 15) * 3321928 / 1000000 ))
+}
+bpow() {     # base k → R (cached in POW<base>)
+  local -n __c=POW$1; local k=$2
+  if [[ -n ${__c[$k]} ]]; then R=${__c[$k]}; return; fi
+  local h=$((k / 2)); bpow "$1" $h; local t=$R
+  bmul "$t" "$t"; ((k % 2)) && bmul "$R" "$1"
+  __c[$k]=$R
+}
+bdivq() {    # num den → Q (bash int quotient, or 2^62 when it would not fit) RM (remainder string)
+  local num=$1 den=$2
+  bstrip "$num"; num=$R; bstrip "$den"; den=$R
+  if ((${#num} - ${#den} > 17)); then Q=4611686018427387904; RM=0; return; fi
+  if ((${#num} < ${#den})); then Q=0; RM=$num; return; fi
+  local i q=0 c
+  if ((${#den} <= 17)); then
+    local d=$((10#$den)) r=0
+    for ((i=0; i<${#num}; i++)); do r=$((r * 10 + ${num:i:1})); q=$((q * 10 + r / d)); r=$((r % d)); done
+    Q=$q RM=$r; return
+  fi
+  local r=0
+  for ((i=0; i<${#num}; i++)); do
+    bstrip "$r${num:i:1}"; r=$R; c=0
+    while bcmp "$r" "$den"; ((R >= 0)); do bsub "$r" "$den"; r=$R; ((c++)); done
+    q=$((q * 10 + c))
+  done
+  Q=$q RM=$r
+}
+dbl_round() {   # sign r e : value r·2^e (r < 2^62) → FS FM FE, rounded to nearest-even
+  local s=$1 r=$2 e=$3 bl sh q
+  if ((r == 0)); then FS=$s FM=0 FE=0; return; fi
+  bitlen $r; bl=$R; sh=$((bl - 53))
+  ((e + sh < -1074)) && sh=$((-1074 - e))
+  if ((sh > 0)); then
+    if ((sh >= 62)); then q=0
+    else
+      local lost=$(( r & ((1 << sh) - 1) )) half=$(( 1 << (sh - 1) ))
+      q=$(( r >> sh ))
+      if ((lost > half || (lost == half && (q & 1)))); then ((q++)); fi
+    fi
+    e=$((e + sh))
+    if ((q >= P53)); then q=$((q >> 1)); ((e++)); fi
+  elif ((sh < 0)); then q=$(( r << -sh )); e=$((e + sh))
+  else q=$r; fi
+  if ((q == 0)); then FS=$s FM=0 FE=0; return; fi
+  if ((e > 971)); then FS=$s FM=-1 FE=0; return; fi
+  FS=$s FM=$q FE=$e
+}
+dbl_parse() {   # number text → FS FM FE
+  local t=$1 c=${DBLC[$1]}
+  if [[ -n $c ]]; then FS=${c%% *}; c=${c#* }; FM=${c% *}; FE=${c#* }; return; fi
+  dparse "$t"; local s=0; [[ $DS == - ]] && s=1
+  if [[ $DD == 0 ]]; then FS=$s FM=0 FE=0
+  elif ((DE >= 0 && ${#DD} + DE <= 18)); then zeros $DE; dbl_round $s $((10#$DD$ZS)) 0
+  elif ((${#DD} <= 15 && DE < 0 && DE >= -22)); then
+    # Clinger's fast path: digits and 10^k are both exact doubles, so one
+    # correctly rounded IEEE division gives the correctly rounded result.
+    local k=$((-DE)); bpow 5 $k; dbl_round 0 $R $k; local pm=$FM pe=$FE
+    dbl_round $s $((10#$DD)) 0; dbl_div $s $FM $FE 0 $pm $pe
+  elif ((${#DD} <= 15 && DE > 0 && DE <= 22)); then
+    bpow 5 $DE; dbl_round 0 $R $DE; local pm=$FM pe=$FE
+    dbl_round $s $((10#$DD)) 0; dbl_mul $s $FM $FE 0 $pm $pe
+  else
+    local P Qd E bp bq num den k
+    if ((DE >= 0)); then zeros $DE; P=$DD$ZS; Qd=1; else P=$DD; zeros $((-DE)); Qd=1$ZS; fi
+    bitlen_str "$P"; bp=$R; bitlen_str "$Qd"; bq=$R
+    E=$((bp - bq - 54))
+    if ((E > 1100)); then FS=$s FM=-1 FE=0; DBLC[$t]="$FS $FM $FE"; return; fi
+    if ((E < -1200)); then FS=$s FM=0 FE=0; DBLC[$t]="$FS $FM $FE"; return; fi
+    for ((k=0; k<12; k++)); do
+      ((E < -1074)) && E=-1074
+      if ((E < 0)); then bpow 2 $((-E)); bmul "$P" "$R"; num=$R; den=$Qd
+      else num=$P; bpow 2 $E; bmul "$Qd" "$R"; den=$R; fi
+      bdivq "$num" "$den"
+      if ((Q >= P53)); then ((E++)); continue; fi
+      if ((Q < P52 && E > -1074)); then ((E--)); continue; fi
+      break
+    done
+    local q=$Q
+    badd "$RM" "$RM"; bcmp "$R" "$den"
+    if ((R > 0 || (R == 0 && (q & 1)))); then ((q++)); fi
+    if ((q >= P53)); then q=$((q >> 1)); ((E++)); fi
+    if ((E > 971)); then FS=$s FM=-1 FE=0; else FS=$s FM=$q FE=$E; fi
+  fi
+  DBLC[$t]="$FS $FM $FE"
+}
+dbl_norm_in() {   # normalise a subnormal mantissa (for mul/div): NM NE
+  NM=$1 NE=$2
+  while ((NM > 0 && NM < P52)); do NM=$((NM << 1)); ((NE--)); done
+}
+dbl_add() {      # s1 m1 e1 s2 m2 e2
+  local s1=$1 m1=$2 e1=$3 s2=$4 m2=$5 e2=$6
+  if ((m1 == -1 || m2 == -1)); then FS=$s1 FM=-1 FE=0; ((m1 == -1)) || FS=$s2; return; fi
+  if ((m2 == 0)); then if ((m1 == 0)); then FS=$((s1 & s2)) FM=0 FE=0; else FS=$s1 FM=$m1 FE=$e1; fi; return; fi
+  if ((m1 == 0)); then FS=$s2 FM=$m2 FE=$e2; return; fi
+  if ((e1 < e2 || (e1 == e2 && m1 < m2))); then local t; t=$s1 s1=$s2 s2=$t; t=$m1 m1=$m2 m2=$t; t=$e1 e1=$e2 e2=$t; fi
+  local d=$((e1 - e2)) a=$((m1 << 3)) b r s
+  if ((d >= 60)); then b=1
+  else b=$((m2 << 3)); if ((d > 0)); then local lost=$(( b & ((1 << d) - 1) )); b=$((b >> d)); ((lost)) && b=$((b | 1)); fi; fi
+  if ((s1 == s2)); then r=$((a + b)); s=$s1
+  else r=$((a - b)); s=$s1; if ((r == 0)); then FS=0 FM=0 FE=0; return; fi; fi
+  dbl_round $s $r $((e1 - 3))
+}
+dbl_mul() {
+  local s=$(( $1 ^ $4 ))
+  if (($2 == -1 || $5 == -1)); then FS=$s FM=-1 FE=0; return; fi
+  if (($2 == 0 || $5 == 0)); then FS=$s FM=0 FE=0; return; fi
+  dbl_norm_in $2 $3; local m1=$NM e1=$NE; dbl_norm_in $5 $6; local m2=$NM e2=$NE
+  local h1=$((m1 >> 26)) l1=$((m1 & 67108863)) h2=$((m2 >> 26)) l2=$((m2 & 67108863))
+  local hh=$((h1 * h2)) hl=$((h1 * l2 + l1 * h2)) ll=$((l1 * l2))
+  local lo=$(( ll + ((hl & 67108863) << 26) )); local cy=$((lo >> 52)); lo=$((lo & (P52 - 1)))
+  local hi=$(( hh + (hl >> 26) + cy ))
+  local r=$(( (hi << 3) | (lo >> 49) )); (( lo & ((1 << 49) - 1) )) && r=$((r | 1))
+  dbl_round $s $r $((e1 + e2 + 49))
+}
+dbl_div() {
+  local s=$(( $1 ^ $4 ))
+  if (($2 == 0)); then FS=$s FM=0 FE=0; return; fi
+  if (($2 == -1)); then FS=$s FM=-1 FE=0; return; fi
+  if (($5 == -1)); then FS=$s FM=0 FE=0; return; fi
+  dbl_norm_in $2 $3; local m1=$NM e1=$NE; dbl_norm_in $5 $6; local m2=$NM e2=$NE
+  local r=$m1 q=0 i
+  for ((i=0; i<56; i++)); do q=$((q << 1)); if ((r >= m2)); then r=$((r - m2)); q=$((q | 1)); fi; r=$((r << 1)); done
+  q=$(( (q << 1) | (r != 0) ))
+  dbl_round $s $q $((e1 - e2 - 56))
+}
+dbl_sqrt() {     # sign m e → FS FM FE (FM=-2 for NaN)
+  if (($2 == 0)); then FS=$1 FM=0 FE=0; return; fi
+  if (($1 == 1)); then FM=-2; return; fi
+  if (($2 == -1)); then FS=0 FM=-1 FE=0; return; fi
+  dbl_norm_in $2 $3; local m=$NM e=$NE sh=56
+  (( (e - sh) % 2 )) && ((sh++))
+  bpow 2 $sh; bmul "$m" "$R"; local N=$R
+  bsqrt "$N"; local r=$R; bmul "$r" "$r"; bcmp "$R" "$N"; local st=$(( R != 0 ))
+  dbl_round 0 $(( (10#$r << 1) | st )) $(( (e - sh) / 2 - 1 ))
+}
+dbl_text() {     # sign m e → R shortest text that reads back as the same double (jq/dtoa style)
+  local s=$1 m=$2 e=$3 sg=
+  ((s)) && sg=-
+  if ((m == -2)); then R=null; return; fi
+  if ((m == 0)); then R=${sg}0; return; fi
+  if ((m == -1)); then R=${sg}1.7976931348623157e+308; return; fi
+  if ((e >= 0 && e <= 10)) && (( (m << e) <= P53 )); then R=$sg$((m << e)); return; fi
+  if ((e < 0 && e > -53)) && (( (m & ((1 << -e) - 1)) == 0 )); then R=$sg$((m >> -e)); return; fi
+  local k=$(( e < 2 ? 2 - e : 0 )) W
+  bpow 5 $k; W=$R; ((e - 2 + k > 0)) && { bpow 2 $((e - 2 + k)); bmul "$W" "$R"; W=$R; }
+  local Vs Hs Ls lowm=2 incl=$(( (m & 1) == 0 ))
+  ((m == P52 && e > -1074)) && lowm=1
+  bmul $((4 * m)) "$W"; Vs=$R; badd "$W" "$W"; local W2=$R
+  badd "$Vs" "$W2"; Hs=$R
+  if ((lowm == 2)); then bsub "$Vs" "$W2"; else bsub "$Vs" "$W"; fi; Ls=$R
+  bpad "$Ls" ${#Vs}; Ls=$R
+  local lv=${#Vs} lo=1 hi=17 mid best= bestC=
+  ((hi > lv - 1)) && hi=$((lv - 1))
+  while ((lo <= hi)); do
+    mid=$(( (lo + hi) / 2 ))
+    if dbl_cand $mid; then best=$CH_HEAD bestC=$CH_C hi=$((mid - 1)); else lo=$((mid + 1)); fi
+  done
+  local head C
+  if [[ -n $best ]]; then head=$best C=$bestC; else C=$Vs head=$Vs; fi
+  local dp=$(( ${#C} - k ))
+  head=${head%%+(0)}
+  fmt_comp "$sg" "$head" $(( dp - ${#head} ))
+  DBLC[$R]="$s $m $e"
+}
+dbl_cand() {     # n → does rounding Vs to n digits land inside [Ls, Hs]?   (uses dbl_text's locals)
+  local n=$1 head=${Vs:0:$1} tf=${Vs:$1:1} rest=${Vs:$1+1} c1 c2
+  if ((tf > 5)) || { ((tf == 5)) && [[ $rest == *[1-9]* || $(( ${head: -1} % 2 )) == 1 ]]; }; then badd "$head" 1; head=$R; fi
+  zeros $((lv - n)); local C=$head$ZS
+  bcmp "$Ls" "$C"; c1=$R; bcmp "$C" "$Hs"; c2=$R
+  if (( (c1 < 0 || (incl && c1 == 0)) && (c2 < 0 || (incl && c2 == 0)) )); then CH_HEAD=$head CH_C=$C; return 0; fi
+  return 1
+}
+num_dbl() {      # op a b → R   (both operands converted to doubles, like jq)
+  local s1 m1 e1
+  dbl_parse "$2"; s1=$FS m1=$FM e1=$FE
+  dbl_parse "$3"
+  case $1 in
+    +) dbl_add $s1 $m1 $e1 $FS $FM $FE;;
+    -) dbl_add $s1 $m1 $e1 $((1 - FS)) $FM $FE;;
+    '*') dbl_mul $s1 $m1 $e1 $FS $FM $FE;;
+    /) dbl_div $s1 $m1 $e1 $FS $FM $FE;;
+  esac
+  dbl_text $FS $FM $FE
+}
+
+# --- unsigned big integers as digit strings (9-digit limbs) ---------
+bstrip() { R=${1##+(0)}; [[ -z $R ]] && R=0; }
+bcmp() {       # magnitude compare of digit strings → R -1/0/1
+  local a b; bstrip "$1"; a=$R; bstrip "$2"; b=$R
+  if ((${#a} != ${#b})); then R=$(( ${#a} < ${#b} ? -1 : 1 ))
+  elif [[ $a == "$b" ]]; then R=0
+  elif [[ $a < $b ]]; then R=-1; else R=1; fi
+}
+bpad() { local n=$2; zeros $((n - ${#1})); R=$ZS$1; }
+badd() {
+  local x=$1 y=$2 r= c=0 i s n
+  n=$(( ${#x} > ${#y} ? ${#x} : ${#y} )); n=$(( (n + 8) / 9 * 9 ))
+  bpad "$x" $n; x=$R; bpad "$y" $n; y=$R
+  for ((i=n-9; i>=0; i-=9)); do
+    s=$((10#${x:i:9} + 10#${y:i:9} + c)); c=$((s / 1000000000)); printf -v s '%09d' $((s % 1000000000)); r=$s$r
+  done
+  ((c)) && r=$c$r
+  bstrip "$r"
+}
+bsub() {       # x - y, x >= y
+  local x=$1 y=$2 r= b=0 i s n
+  n=$(( ${#x} > ${#y} ? ${#x} : ${#y} )); n=$(( (n + 8) / 9 * 9 ))
+  bpad "$x" $n; x=$R; bpad "$y" $n; y=$R
+  for ((i=n-9; i>=0; i-=9)); do
+    s=$((10#${x:i:9} - 10#${y:i:9} - b))
+    if ((s < 0)); then s=$((s + 1000000000)); b=1; else b=0; fi
+    printf -v s '%09d' $s; r=$s$r
+  done
+  bstrip "$r"
+}
+bmul() {
+  local x=$1 y=$2 i j t c n m
+  local -a a=() b=() r=()
+  n=$(( (${#x} + 8) / 9 * 9 )); bpad "$x" $n; x=$R
+  m=$(( (${#y} + 8) / 9 * 9 )); bpad "$y" $m; y=$R
+  for ((i=n-9; i>=0; i-=9)); do a+=($((10#${x:i:9}))); done
+  for ((i=m-9; i>=0; i-=9)); do b+=($((10#${y:i:9}))); done
+  for ((i=0; i<${#a[@]}+${#b[@]}; i++)); do r[i]=0; done
+  for ((i=0; i<${#a[@]}; i++)); do
+    c=0
+    for ((j=0; j<${#b[@]}; j++)); do
+      t=$(( r[i+j] + a[i] * b[j] + c )); r[i+j]=$((t % 1000000000)); c=$((t / 1000000000))
+    done
+    j=${#b[@]}
+    while ((c)); do t=$((r[i+j] + c)); r[i+j]=$((t % 1000000000)); c=$((t / 1000000000)); ((j++)); done
+  done
+  local s=; for ((i=${#r[@]}-1; i>=0; i--)); do printf -v t '%09d' "${r[i]}"; s+=$t; done
+  bstrip "$s"
+}
+
+# --- signed decimal arithmetic --------------------------------------
+dadd() {       # (s1 d1 e1) + (s2 d2 e2) → fmt_comp
+  local s1=$1 d1=$2 e1=$3 s2=$4 d2=$5 e2=$6
+  if [[ $d1 == 0 ]]; then fmt_comp "$s2" "$d2" "$e2"; return; fi
+  if [[ $d2 == 0 ]]; then fmt_comp "$s1" "$d1" "$e1"; return; fi
+  local a1=$((${#d1} + e1)) a2=$((${#d2} + e2))
+  if ((a1 - a2 > 40)); then fmt_comp "$s1" "$d1" "$e1"; return; fi
+  if ((a2 - a1 > 40)); then fmt_comp "$s2" "$d2" "$e2"; return; fi
+  local e=$(( e1 < e2 ? e1 : e2 ))
+  zeros $((e1 - e)); d1=$d1$ZS; zeros $((e2 - e)); d2=$d2$ZS
+  if [[ $s1 == "$s2" ]]; then badd "$d1" "$d2"; fmt_comp "$s1" "$R" $e; return; fi
+  bcmp "$d1" "$d2"
+  case $R in
+    0) R=0;;
+    1) bsub "$d1" "$d2"; fmt_comp "$s1" "$R" $e;;
+    -1) bsub "$d2" "$d1"; fmt_comp "$s2" "$R" $e;;
+  esac
+}
+isint17() { [[ $1 == ?(-)+([0-9]) && ${#1} -le 17 ]]; }
+num_add() {
+  if isint17 "$1" && isint17 "$2"; then fmt_int $(($1 + $2)); return; fi
+  num_dbl + "$1" "$2"
+}
+num_sub() {
+  if isint17 "$1" && isint17 "$2"; then fmt_int $(($1 - $2)); return; fi
+  num_dbl - "$1" "$2"
+}
+num_mul() {
+  if [[ $1 == ?(-)+([0-9]) && $2 == ?(-)+([0-9]) && ${#1} -le 9 && ${#2} -le 9 ]]; then fmt_int $(($1 * $2)); return; fi
+  num_dbl '*' "$1" "$2"
+}
+num_div() {    # caller checks divisor != 0
+  if isint17 "$1" && isint17 "$2" && (($1 % $2 == 0)) && (( ${1#-} <= P53 && ${2#-} <= P53 )); then fmt_int $(($1 / $2)); return; fi
+  num_dbl / "$1" "$2"
+}
+num_neg() {
+  if isint17 "$1" && (( ${1#-} <= P53 )); then
+    if [[ $1 == 0 ]]; then R=-0; elif [[ $1 == -* ]]; then R=${1#-}; else R=-$1; fi; return
+  fi
+  dbl_parse "$1"; dbl_text $((1 - FS)) $FM $FE
+}
+num_cmp() {    # → R -1/0/1
+  if isint17 "$1" && isint17 "$2"; then R=$(( $1 < $2 ? -1 : ($1 > $2 ? 1 : 0) )); return; fi
+  local s1 d1 e1; dparse "$1"; s1=$DS d1=$DD e1=$DE; dparse "$2"
+  local z1=0 z2=0; [[ $d1 == 0 ]] && z1=1; [[ $DD == 0 ]] && z2=1
+  local g1 g2  # sign as -1/0/1
+  if ((z1)); then g1=0; elif [[ $s1 == - ]]; then g1=-1; else g1=1; fi
+  if ((z2)); then g2=0; elif [[ $DS == - ]]; then g2=-1; else g2=1; fi
+  if ((g1 != g2)); then R=$(( g1 < g2 ? -1 : 1 )); return; fi
+  if ((g1 == 0)); then R=0; return; fi
+  local a1=$((${#d1} + e1)) a2=$((${#DD} + DE)) m
+  if ((a1 != a2)); then m=$(( a1 < a2 ? -1 : 1 ))
+  else
+    local x=$d1 y=$DD
+    if ((${#x} < ${#y})); then zeros $((${#y} - ${#x})); x+=$ZS; else zeros $((${#x} - ${#y})); y+=$ZS; fi
+    if [[ $x == "$y" ]]; then m=0; elif [[ $x < $y ]]; then m=-1; else m=1; fi
+  fi
+  R=$(( g1 * m ))
+}
+num_toint() {  # truncate toward zero to a bash integer (clamped)
+  if [[ $1 == ?(-)+([0-9]) && ${#1} -le 18 ]]; then R=$((10#${1#-})); [[ $1 == -* ]] && R=$((-R)); return; fi
+  dparse "$1"; local d=$DD e=$DE
+  if ((e >= 0)); then
+    if ((${#d} + e > 18)); then R=999999999999999999; else zeros $e; R=$((10#$d$ZS)); fi
+  else
+    local n=$((${#d} + e)); if ((n <= 0)); then R=0; else R=$((10#${d:0:n})); fi
+  fi
+  [[ $DS == - ]] && R=$((-R))
+}
+num_floorint() {   # floor to a bash integer
+  num_toint "$1"; local t=$R
+  if [[ $1 == -* ]] && ! [[ $1 == ?(-)+([0-9]) ]]; then
+    dparse "$1"; if ((DE < 0)) && [[ $DD != 0 ]]; then ((t--)); fi
+  fi
+  R=$t
+}
+num_ceilint() {
+  num_toint "$1"; local t=$R
+  if [[ $1 != -* ]] && ! [[ $1 == +([0-9]) ]]; then
+    dparse "$1"; if ((DE < 0)) && [[ $DD != 0 ]]; then ((t++)); fi
+  fi
+  R=$t
+}
+num_round() {  # mode: floor ceil round trunc → computed number text
+  dparse "$1"; local s=$DS d=$DD e=$DE
+  if ((e >= 0)) || [[ $d == 0 ]]; then fmt_comp "$s" "$d" "$e"; return; fi
+  local n=$((${#d} + e)) ip fr
+  if ((n > 0)); then ip=${d:0:n}; fr=${d:n}; else ip=0; zeros $((-n)); fr=$ZS$d; fi
+  local up=0
+  case $2 in
+    floor) [[ $s == - ]] && up=1;;
+    ceil)  [[ $s != - ]] && up=1;;
+    round) ((10#${fr:0:1} >= 5)) && up=1;;
+  esac
+  ((up)) && { badd "$ip" 1; ip=$R; }
+  fmt_comp "$s" "$ip" 0
+}
+bsqrt() {      # floor(sqrt(N)) for a digit string, digit by digit
+  local N=$1 p=0 r=0 i c x y t
+  ((${#N} % 2)) && N=0$N
+  for ((i=0; i<${#N}; i+=2)); do
+    bmul "$r" 100; badd "$R" "${N:i:2}"; c=$R
+    bmul "$p" 20; t=$R
+    for ((x=9; x>=0; x--)); do badd "$t" $x; bmul "$R" $x; y=$R; bcmp "$y" "$c"; ((R <= 0)) && break; done
+    bsub "$c" "$y"; r=$R; bmul "$p" 10; badd "$R" $x; p=$R
+  done
+  R=$p
+}
+num_sqrt() {
+  dparse "$1"
+  if [[ $DD == 0 ]]; then R=0; return; fi
+  if [[ $DS == - ]]; then R=null; return; fi
+  local d=$DD e=$DE k
+  k=$((36 - ${#d})); ((k < 0)) && k=0; (((e - k) % 2)) && ((k++))
+  zeros $k; bsqrt "$d$ZS"; fmt_comp "" "$R" $(((e - k) / 2))
+}
+
+# ════════════════════════════════════════════════════════════════════
+# 3. STRINGS  (bytes in the C locale; codepoints decoded by hand)
+# ════════════════════════════════════════════════════════════════════
+P_HIGH=$'*[\x80-\xff]*'
+P_CONT=$'[\x80-\xbf]'
+P_ESC=$'*[\x01-\x1f\x7f"\\\\]*'
+P_CTL=$'*[\x01-\x1f\x7f]*'
+declare -a CTLCH=() CTLESC=()
+for ((i=1; i<32; i++)); do printf -v h '%02x' $i; printf -v CTLCH[i] "\\x$h"; CTLESC[i]="\\u00$h"; done
+CTLCH[127]=$'\x7f'; CTLESC[127]='\u007f'
+CTLESC[8]='\b'; CTLESC[9]='\t'; CTLESC[10]='\n'; CTLESC[12]='\f'; CTLESC[13]='\r'
+unset i h
+
+cplen() {      # number of codepoints
+  if [[ $1 != $P_HIGH ]]; then R=${#1}; return; fi
+  local t=${1//$P_CONT/}; R=${#t}
+}
+ord() { printf -v R %d "'$1"; }
+utf8() {       # codepoint → bytes in R
+  local c=$1 h
+  if ((c < 0 || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF))); then c=0xFFFD; fi
+  if ((c == 0)); then R=$'\xc0\x80'   # NUL cannot live in a bash string
+  elif ((c < 0x80)); then printf -v h %02x $c; printf -v R "\\x$h"
+  elif ((c < 0x800)); then printf -v R "\\x%x\\x%x" $((0xC0|c>>6)) $((0x80|c&63)); printf -v R "$R"
+  elif ((c < 0x10000)); then printf -v R "\\x%x\\x%x\\x%x" $((0xE0|c>>12)) $((0x80|(c>>6)&63)) $((0x80|c&63)); printf -v R "$R"
+  else printf -v R "\\x%x\\x%x\\x%x\\x%x" $((0xF0|c>>18)) $((0x80|(c>>12)&63)) $((0x80|(c>>6)&63)) $((0x80|c&63)); printf -v R "$R"; fi
+}
+explode_str() { # string → CP (array of codepoints)
+  local s=$1 i=0 n=${#1} b b2 b3 b4 c; CP=()
+  if [[ $s != $P_HIGH ]]; then
+    for ((i=0; i<n; i++)); do printf -v c %d "'${s:i:1}"; CP+=($c); done; return
+  fi
+  while ((i < n)); do
+    printf -v b %d "'${s:i:1}"
+    if ((b < 0x80)); then CP+=($b); ((i++))
+    elif ((b >= 0xF0 && i + 3 < n + 0)); then
+      printf -v b2 %d "'${s:i+1:1}"; printf -v b3 %d "'${s:i+2:1}"; printf -v b4 %d "'${s:i+3:1}"
+      CP+=($(( (b&7)<<18 | (b2&63)<<12 | (b3&63)<<6 | (b4&63) ))); ((i+=4))
+    elif ((b >= 0xE0)); then
+      printf -v b2 %d "'${s:i+1:1}"; printf -v b3 %d "'${s:i+2:1}"
+      CP+=($(( (b&15)<<12 | (b2&63)<<6 | (b3&63) ))); ((i+=3))
+    elif ((b >= 0xC0)); then
+      printf -v b2 %d "'${s:i+1:1}"; CP+=($(( (b&31)<<6 | (b2&63) ))); ((i+=2))
+    else CP+=(65533); ((i++)); fi
+  done
+}
+str_chars() {  # string → CH (array of UTF-8 characters)
+  local s=$1 i n=${#1} c; CH=()
+  if [[ $s != $P_HIGH ]]; then for ((i=0; i<n; i++)); do CH[i]=${s:i:1}; done; return; fi
+  for ((i=0; i<n; i++)); do
+    c=${s:i:1}
+    if [[ $c == $P_CONT && ${#CH[@]} -gt 0 ]]; then CH[-1]+=$c; else CH+=("$c"); fi
+  done
+}
+str_slice() {  # s start len (codepoints) → R
+  if [[ $1 != $P_HIGH ]]; then R=${1:$2:$3}; return; fi
+  str_chars "$1"; local IFS=; R="${CH[*]:$2:$3}"
+}
+jesc() {       # bytes → quoted JSON string in R
+  local s=$1
+  if [[ $s == $P_ESC ]]; then
+    s=${s//\\/\\\\}; s=${s//\"/\\\"}
+    if [[ $s == $P_CTL ]]; then
+      local i; for i in 10 9 13 8 12 {1..7} 11 {14..31} 127; do
+        [[ $s == *"${CTLCH[i]}"* ]] && s=${s//"${CTLCH[i]}"/"${CTLESC[i]}"}
+      done
+    fi
+  fi
+  [[ $s == *$'\xc0\x80'* ]] && s=${s//$'\xc0\x80'/'\u0000'}
+  R=\"$s\"
+}
+
+# ════════════════════════════════════════════════════════════════════
+# 4. JSON PARSER — works on a 2 KiB sliding window so that substring
+#    operations stay O(window) instead of O(input).
+# ════════════════════════════════════════════════════════════════════
+JIN= JINL=0 JPOS=0 JW= JWL=0 JI=0 JERR=
+RE_JN='^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?'
+RE_STRSEG='^[^"\\]*'
+jload() { JIN=$1; JINL=${#1}; JPOS=0; JI=0; JW=${JIN:0:2048}; JWL=${#JW}; }
+jrefill() { JPOS=$((JPOS + JI)); JW=${JIN:JPOS:2048}; JWL=${#JW}; JI=0; }
+jskip() {
+  [[ ${JW:JI:1} == [$' \t\n\r'] ]] || return 0
+  local r t
+  while :; do
+    ((JWL - JI < 400 && JPOS + JWL < JINL)) && jrefill
+    r=${JW:JI:128}; t=${r%%[!$' \t\n\r']*}; JI=$((JI + ${#t}))
+    ((${#t} < ${#r} || ${#r} == 0)) && return 0
+  done
+}
+jeof() { ((JWL - JI < 400 && JPOS + JWL < JINL)) && jrefill; jskip; ((JPOS + JI >= JINL)); }
+jfail() { JERR=$1; return 1; }
+jvalue() {
+  ((JWL - JI < 400 && JPOS + JWL < JINL)) && jrefill
+  jskip
+  local c=${JW:JI:1}
+  case $c in
+    '{')
+      ((JI++)); obj_new; local o=$R k
+      jskip; if [[ ${JW:JI:1} == '}' ]]; then ((JI++)); R=$o; return 0; fi
+      while :; do
+        jskip; [[ ${JW:JI:1} == '"' ]] || { jfail "Object keys must be strings"; return 1; }
+        jstring || return 1; k=$R
+        jskip; [[ ${JW:JI:1} == : ]] || { jfail "Objects must consist of key:value pairs"; return 1; }
+        ((JI++)); jvalue || return 1; obj_put "$o" "$k" "$R"
+        jskip; c=${JW:JI:1}
+        if [[ $c == , ]]; then ((JI++)); elif [[ $c == '}' ]]; then ((JI++)); break
+        else jfail "Expected separator between values"; return 1; fi
+      done
+      R=$o;;
+    '[')
+      ((JI++)); local -a items=()
+      jskip; if [[ ${JW:JI:1} == ']' ]]; then ((JI++)); mk_arr; return 0; fi
+      while :; do
+        jvalue || return 1; items+=("$R")
+        jskip; c=${JW:JI:1}
+        if [[ $c == , ]]; then ((JI++)); elif [[ $c == ']' ]]; then ((JI++)); break
+        else jfail "Expected separator between values"; return 1; fi
+      done
+      mk_arr "${items[@]}";;
+    '"') jstring || return 1; mk_str "$R";;
+    t) [[ ${JW:JI:4} == true ]] || { jfail "Invalid literal"; return 1; }; JI=$((JI+4)); R=2;;
+    f) [[ ${JW:JI:5} == false ]] || { jfail "Invalid literal"; return 1; }; JI=$((JI+5)); R=1;;
+    n) [[ ${JW:JI:4} == null ]] || { jfail "Invalid literal"; return 1; }; JI=$((JI+4)); R=0;;
+    [-0-9])
+      [[ ${JW:JI:64} =~ $RE_JN ]] || { jfail "Invalid numeric literal"; return 1; }
+      local m=${BASH_REMATCH[0]}
+      if ((${#m} >= 60)); then [[ ${JIN:JPOS+JI} =~ $RE_JN ]]; m=${BASH_REMATCH[0]}; fi
+      JI=$((JI + ${#m})); numcanon "$m"; mk_num "$R";;
+    '') jfail "Unfinished JSON term"; return 1;;
+    *) jfail "Invalid literal"; return 1;;
+  esac
+}
+jstring() {    # at opening quote → R decoded bytes
+  ((JI++)); local s= seg c h h2 cp
+  while :; do
+    ((JWL - JI < 400 && JPOS + JWL < JINL)) && jrefill
+    seg=${JW:JI:256}
+    [[ $seg =~ $RE_STRSEG ]]; s+=${BASH_REMATCH[0]}; JI=$((JI + ${#BASH_REMATCH[0]}))
+    c=${JW:JI:1}
+    case $c in
+      '"') ((JI++)); R=$s; return 0;;
+      '\')
+        c=${JW:JI+1:1}; JI=$((JI+2))
+        case $c in
+          n) s+=$'\n';; t) s+=$'\t';; r) s+=$'\r';; b) s+=$'\b';; f) s+=$'\f';;
+          /) s+=/;; '\') s+='\';; '"') s+='"';;
+          u) h=${JW:JI:4}; [[ $h == [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] ]] || { jfail "Invalid escape"; return 1; }
+             JI=$((JI+4)); cp=$((16#$h))
+             if ((cp >= 0xD800 && cp <= 0xDBFF)) && [[ ${JW:JI:2} == '\u' ]]; then
+               h2=${JW:JI+2:4}
+               if [[ $h2 == [dD][c-fC-F][0-9a-fA-F][0-9a-fA-F] ]]; then
+                 cp=$(( 0x10000 + ((cp - 0xD800) << 10) + (16#$h2 - 0xDC00) )); JI=$((JI+6))
+               fi
+             fi
+             utf8 $cp; s+=$R;;
+          *) jfail "Invalid escape"; return 1;;
+        esac;;
+      '') if ((JPOS + JI >= JINL)); then jfail "Unfinished string"; return 1; fi;;
+    esac
+  done
+}
+parse_json_text() {   # whole text must be exactly one value → R
+  jload "$1"; jvalue || return 1
+  jeof || { jfail "Unexpected extra JSON values"; return 1; }
+}
+
+# ════════════════════════════════════════════════════════════════════
+#    SERIALISER
+# ════════════════════════════════════════════════════════════════════
+DIND= DSORT=0 OB=
+declare -a INDC=()
+indent_str() {
+  if [[ -z ${INDC[$1]+x} ]]; then local i s=; for ((i=0; i<$1; i++)); do s+=$DIND; done; INDC[$1]=$s; fi
+  R=${INDC[$1]}
+}
+str_gt() { [[ $1 > $2 ]]; }
+sorted_key_idx() {     # object → R "i j k" key indices in byte order (cached)
+  if [[ -n ${SKI[$1]+x} ]]; then R=${SKI[$1]}; return; fi
+  local o=$1 i n=${L[$1]}; local -a ks=() ix=()
+  for ((i=0; i<n; i++)); do ks[i]=${K[$o:$i]}; done
+  for ((i=0; i<n; i++)); do ix[i]=$i; done
+  if ((n > 1)); then
+    local -a ord=("${ks[@]}"); msort str_gt ord
+    local -A pos=(); for ((i=0; i<n; i++)); do pos["k${ks[i]}"]=$i; done
+    for ((i=0; i<n; i++)); do ix[i]=${pos["k${ord[i]}"]}; done
+  fi
+  SKI[$1]="${ix[*]}"; R=${SKI[$1]}
+}
+dump() {
+  local id=$1 lv=$2
+  case ${T[id]} in
+    N) OB+=null;; F) OB+=false;; B) OB+=true;;
+    n) OB+=${V[id]};;
+    s) jesc "${V[id]}"; OB+=$R;;
+    a)
+      local n=${L[id]} i
+      if ((n == 0)); then OB+='[]'; return; fi
+      if [[ -n $DIND ]]; then
+        local in1 in0; indent_str $((lv+1)); in1=$R; indent_str $lv; in0=$R
+        OB+='['
+        for ((i=0; i<n; i++)); do ((i)) && OB+=,; OB+=$'\n'$in1; dump "${C[$id:$i]}" $((lv+1)); done
+        OB+=$'\n'$in0']'
+      else
+        OB+='['; for ((i=0; i<n; i++)); do ((i)) && OB+=,; dump "${C[$id:$i]}" 0; done; OB+=']'
+      fi;;
+    o)
+      local n=${L[id]} i j=0 sep=:
+      if ((n == 0)); then OB+='{}'; return; fi
+      local -a ord
+      if ((DSORT)); then sorted_key_idx "$id"; ord=($R); else for ((i=0; i<n; i++)); do ord[i]=$i; done; fi
+      if [[ -n $DIND ]]; then
+        local in1 in0; indent_str $((lv+1)); in1=$R; indent_str $lv; in0=$R
+        OB+='{'
+        for i in "${ord[@]}"; do
+          ((j++)) && OB+=,; jesc "${K[$id:$i]}"; OB+=$'\n'$in1$R': '; dump "${C[$id:$i]}" $((lv+1))
+        done
+        OB+=$'\n'$in0'}'
+      else
+        OB+='{'
+        for i in "${ord[@]}"; do ((j++)) && OB+=,; jesc "${K[$id:$i]}"; OB+=$R:; dump "${C[$id:$i]}" 0; done
+        OB+='}'
+      fi;;
+  esac
+}
+tojson() {     # compact, insertion order → R
+  local sd=$DIND ss=$DSORT so=$OB
+  DIND= DSORT=0 OB=; dump "$1" 0; R=$OB
+  DIND=$sd DSORT=$ss OB=$so
+}
+tostr() { if [[ ${T[$1]} == s ]]; then R=${V[$1]}; else tojson "$1"; fi; }
+
+# ════════════════════════════════════════════════════════════════════
+#    ORDERING  (null < false < true < numbers < strings < arrays < objects)
+# ════════════════════════════════════════════════════════════════════
+msort() {      # stable bottom-up merge sort; $1 = "greater-than" predicate, $2 = array name
+  local -n __a=$2; local cmp=$1 n=${#__a[@]} w lo mid hi i j k
+  ((n < 2)) && return
+  local -a src=("${__a[@]}") dst
+  for ((w=1; w<n; w*=2)); do
+    dst=(); k=0
+    for ((lo=0; lo<n; lo+=2*w)); do
+      mid=$(( lo + w < n ? lo + w : n )); hi=$(( lo + 2*w < n ? lo + 2*w : n )); i=$lo; j=$mid
+      while ((i < mid && j < hi)); do
+        if $cmp "${src[i]}" "${src[j]}"; then dst[k++]=${src[j++]}; else dst[k++]=${src[i++]}; fi
+      done
+      while ((i < mid)); do dst[k++]=${src[i++]}; done
+      while ((j < hi)); do dst[k++]=${src[j++]}; done
+    done
+    src=("${dst[@]}")
+  done
+  __a=("${src[@]}")
+}
+cmp_val() {    # → R -1/0/1
+  local a=$1 b=$2
+  if [[ $a == "$b" ]]; then R=0; return; fi
+  local ta=${T[a]} tb=${T[b]}
+  if [[ $ta != "$tb" ]]; then R=$(( TORD[$ta] < TORD[$tb] ? -1 : 1 )); return; fi
+  case $ta in
+    N|F|B) R=0;;
+    n) num_cmp "${V[a]}" "${V[b]}";;
+    s) if [[ ${V[a]} == "${V[b]}" ]]; then R=0; elif [[ ${V[a]} < ${V[b]} ]]; then R=-1; else R=1; fi;;
+    a) local na=${L[a]} nb=${L[b]} i
+       for ((i=0; i<na && i<nb; i++)); do cmp_val "${C[$a:$i]}" "${C[$b:$i]}"; ((R)) && return; done
+       R=$(( na < nb ? -1 : (na > nb ? 1 : 0) ));;
+    o) local -a ia ib; sorted_key_idx "$a"; ia=($R); sorted_key_idx "$b"; ib=($R)
+       local na=${#ia[@]} nb=${#ib[@]} i ka kb
+       for ((i=0; i<na && i<nb; i++)); do
+         ka=${K[$a:${ia[i]}]} kb=${K[$b:${ib[i]}]}
+         if [[ $ka != "$kb" ]]; then if [[ $ka < $kb ]]; then R=-1; else R=1; fi; return; fi
+       done
+       if ((na != nb)); then R=$(( na < nb ? -1 : 1 )); return; fi
+       for ((i=0; i<na; i++)); do cmp_val "${C[$a:${ia[i]}]}" "${C[$b:${ib[i]}]}"; ((R)) && return; done
+       R=0;;
+  esac
+}
+
+# collation keys: an order-preserving byte encoding of JSON values (objects
+# excluded), so sorting can compare plain strings with [[ > ]].
+#   null \x10  false \x11  true \x12  number \x13{L|M|N}…\x02/~  string \x14…\x01\x01  array \x15…\x01
+ckey() {       # value → R key, status 1 if the value contains an object
+  local x=$1
+  case ${T[x]} in
+    N) R=$'\x10';; F) R=$'\x11';; B) R=$'\x12';;
+    n) dparse "${V[x]}"
+       if [[ $DD == 0 ]]; then R=$'\x13M'
+       else
+         local adj=$(( ${#DD} + DE + 500000000 ))
+         if [[ $DS == - ]]; then
+           local c=${DD//0/j}; c=${c//1/i}; c=${c//2/h}; c=${c//3/g}; c=${c//4/f}; c=${c//5/e}; c=${c//6/d}; c=${c//7/c}; c=${c//8/b}; c=${c//9/a}
+           R=$'\x13L'$((1000000000 - adj))$c'~'
+         else R=$'\x13N'$adj$DD$'\x02'; fi
+       fi;;
+    s) R=${V[x]}; [[ $R == *$'\x01'* ]] && R=${R//$'\x01'/$'\x01\x02'}; R=$'\x14'$R$'\x01\x01';;
+    a) local o=$'\x15' i
+       for ((i=0; i<L[x]; i++)); do ckey "${C[$x:$i]}" || return 1; o+=$R; done
+       R=$o$'\x01';;
+    *) return 1;;
+  esac
+  return 0
+}
+ck_gt() { [[ ${CK[$1]} > ${CK[$2]} ]]; }
+sort_idx() {   # values-array-name → IX sorted (stable) indices; uses collation keys when possible
+  local -n __vs=$1; local i n=${#__vs[@]} ok=1
+  IX=(); CK=()
+  for ((i=0; i<n; i++)); do IX[i]=$i; done
+  for ((i=0; i<n; i++)); do ckey "${__vs[i]}" || { ok=0; break; }; CK[i]=$R; done
+  if ((ok)); then msort ck_gt IX; SORT_CK=1
+  else SKV=("${__vs[@]}"); msort skv_gt IX; SORT_CK=0; fi
+}
+skv_gt() { cmp_val "${SKV[$1]}" "${SKV[$2]}"; ((R > 0)); }
+same_key() {   # i j → are sort keys i and j equal (after sort_idx)
+  if ((SORT_CK)); then [[ ${CK[$1]} == "${CK[$2]}" ]]; else val_eq "${SKV[$1]}" "${SKV[$2]}"; fi
+}
+val_gt() { cmp_val "$1" "$2"; ((R > 0)); }
+val_eq() { cmp_val "$1" "$2"; ((R == 0)); }
+
+# ════════════════════════════════════════════════════════════════════
+# 5. LEXER + PARSER  (jq grammar, precedence from jq's parser.y)
+#   pipe '|'  <  ','  <  '//'  <  assignment ops  <  or  <  and
+#   <  comparisons  <  '+' '-'  <  '*' '/' '%'  <  unary/postfix
+#   AST nodes live in NT/NA/NB/NC/ND/NE.
+# ════════════════════════════════════════════════════════════════════
+declare -a NT=() NA=() NB=() NC=() ND=() NE=()
+NN=0
+mkn() { NT[NN]=$1; NA[NN]=$2; NB[NN]=$3; NC[NN]=$4; ND[NN]=$5; NE[NN]=$6; R=$NN; ((NN++)); }
+
+PS= PP=0 LPP=-1 TK= TX= TE=0 PNAME=
+RE_NUMT='^(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?'
+RE_ID='^[a-zA-Z_][a-zA-Z0-9_]*(::[a-zA-Z_][a-zA-Z0-9_]*)*'
+RE_FIELD='^\.[a-zA-Z_][a-zA-Z0-9_]*'
+RE_VAR='^\$(__loc__|[a-zA-Z_][a-zA-Z0-9_]*(::[a-zA-Z_][a-zA-Z0-9_]*)*)'
+RE_FMT='^@[a-zA-Z0-9_]+'
+RE_OP='^(\?//=|\?//|\|=|\+=|-=|\*=|/=|%=|//=|==|!=|<=|>=|//|\.\.|[].[{}()|,:;=<>+*/%?-])'
+RE_WS='^[[:space:]]+'
+RE_CMT=$'^#[^\n]*'
+
+perr() {
+  local pre=${PS:0:PP} ln; ln=${pre//[!$'\n']/}; ln=$(( ${#ln} + 1 ))
+  printf 'sift: error: syntax error: %s at %s, line %d:\n%s\nsift: 1 compile error\n' "$1" "$PNAME" "$ln" "$PS" >&2
+  exit 3
+}
+lex() {
+  ((PP == LPP)) && return
+  local c r
+  while :; do
+    c=${PS:PP:1}
+    case $c in
+      ' '|$'\t'|$'\n'|$'\r'|$'\f'|$'\v') ((PP++));;
+      '#') r=${PS:PP}; r=${r%%$'\n'*}; PP=$((PP + ${#r}));;
+      *) break;;
+    esac
+  done
+  LPP=$PP
+  case $c in
+    '') TK=eof TX= TE=$PP; return;;
+    [a-zA-Z_]) r=${PS:PP:256}; [[ $r =~ $RE_ID ]]; TK=id;;
+    [0-9]) r=${PS:PP:256}; [[ $r =~ $RE_NUMT ]]; TK=num;;
+    '"') TK=str TX='"' TE=$((PP + 1)); return;;
+    '$') r=${PS:PP:256}; [[ $r =~ $RE_VAR ]] || perr "bad variable name"; TK=var;;
+    '@') r=${PS:PP:256}; [[ $r =~ $RE_FMT ]] || perr "bad format name"; TK=fmt;;
+    .) r=${PS:PP+1:1}
+       case $r in
+         [a-zA-Z_]) r=${PS:PP:256}; [[ $r =~ $RE_FIELD ]]; TK=field;;
+         [0-9]) r=${PS:PP:256}; [[ $r =~ $RE_NUMT ]]; TK=num;;
+         .) TK=op TX=.. TE=$((PP + 2)); return;;
+         *) TK=op TX=. TE=$((PP + 1)); return;;
+       esac;;
+    *) r=${PS:PP:3}
+       case $r in
+         '?//'*) [[ $r == '?//=' ]] && TX='?//=' || TX='?//';;
+         '//='*) TX='//=';;
+         '|='*|'+='*|'-='*|'*='*|'/='*|'%='*|'=='*|'!='*|'<='*|'>='*|'//'*) TX=${r:0:2};;
+         [][{}\(\)\|,:\;=\<\>+*/%?-]*) TX=${r:0:1};;
+         *) perr "unexpected character '$c'";;
+       esac
+       TK=op TE=$((PP + ${#TX})); return;;
+  esac
+  TX=${BASH_REMATCH[0]}; TE=$((PP + ${#TX}))
+}
+isop() { ((PP == LPP)) || lex; [[ $TK == op && $TX == "$1" ]]; }
+iskw() { ((PP == LPP)) || lex; [[ $TK == id && $TX == "$1" ]]; }
+eat() { PP=$TE; }
+expect() { lex; [[ ($TK == op || $TK == id) && $TX == "$1" ]] || perr "unexpected '${TX:-end of file}', expecting '$1'"; PP=$TE; }
+lit_str() { mk_str "$1"; mkn LIT "$R"; }
+
+p_program() { p_pipe; local n=$R; lex; [[ $TK == eof ]] || perr "unexpected '$TX'"; R=$n; }
+p_pipe() {
+  if iskw def; then p_def; local d=$R; p_pipe; ND[d]=$R; R=$d; return; fi
+  p_bin 2; local l=$R
+  if isop '|'; then eat; p_pipe; mkn PIPE "$l" "$R"; else R=$l; fi
+}
+p_def() {
+  eat; lex; [[ $TK == id ]] || perr "expected a function name after def"
+  local name=$TX ps=; eat
+  if isop '('; then
+    eat
+    while :; do
+      lex
+      if [[ $TK == var ]]; then ps+="$TX "; elif [[ $TK == id ]]; then ps+="$TX "; else perr "bad parameter"; fi
+      eat
+      if isop ';'; then eat; continue; fi
+      expect ')'; break
+    done
+  fi
+  expect ':'; p_pipe; local body=$R; expect ';'
+  local -a pa=($ps)
+  mkn DEF "$name" "${ps% }" "$body" "" "${#pa[@]}"
+}
+# precedence climbing over the binary operators
+#   2 ','   3 '//' (right)   4 assignment   5 or   6 and   7 comparisons   8 + -   9 * / %
+binprec() {
+  BP=0
+  if [[ $TK == op ]]; then
+    case $TX in
+      ,) BP=2;; //) BP=3;;
+      '='|'|='|'+='|'-='|'*='|'/='|'%='|'//=') BP=4;;
+      '=='|'!='|'<'|'<='|'>'|'>=') BP=7;;
+      +|-) BP=8;; '*'|/|%) BP=9;;
+    esac
+  elif [[ $TK == id ]]; then
+    case $TX in or) BP=5;; and) BP=6;; esac
+  fi
+}
+p_bin() {
+  local minp=$1 l op pr
+  p_unary; l=$R
+  while :; do
+    ((PP == LPP)) || lex
+    binprec; pr=$BP
+    ((pr == 0 || pr < minp)) && break
+    op=$TX; PP=$TE
+    if ((pr == 3)); then p_bin 3; else p_bin $((pr + 1)); fi
+    case $pr in
+      2) mkn COMMA "$l" "$R";;
+      3) mkn ALT "$l" "$R";;
+      4) mkn ASSIGN "$op" "$l" "$R";;
+      5) mkn OR "$l" "$R";;
+      6) mkn AND "$l" "$R";;
+      *) mkn BIN "$op" "$l" "$R";;
+    esac
+    l=$R
+  done
+  R=$l
+}
+p_unary() { if isop -; then eat; p_unary; mkn NEG "$R"; else p_postfix; fi; }
+p_postfix() {     # $1=1 → do not consume 'as' (reduce/foreach source)
+  local noas=$1; PRIM_IDX=0 PRIM_EXP=0; p_primary
+  local t=$R k to built=$PRIM_IDX isexp=$PRIM_EXP
+  while :; do
+    ((PP == LPP)) || lex
+    if ((isexp)); then   # if/reduce/foreach/try/label are expressions: only '?' may follow
+      if [[ $TK == op && $TX == '?' ]]; then eat; mkn TRY "$t" ""; t=$R; continue; fi
+      break
+    fi
+    if [[ $TK == field ]]; then eat; lit_str "${TX:1}"; mkn IDX "$t" "$R" ""; t=$R; built=1; continue; fi
+    if [[ $TK == op ]]; then
+      case $TX in
+        .) if [[ ${PS:TE:1} == '"' ]]; then eat; lex; p_string ""; mkn IDX "$t" "$R" ""; t=$R; built=1; continue
+           elif [[ ${PS:TE:1} == '[' ]]; then eat; continue; fi
+           break;;
+        '[') eat
+             if isop ']'; then eat; mkn ITER "$t" ""; t=$R; built=1; continue; fi
+             if isop :; then eat; p_pipe; to=$R; expect ']'; mkn SLICE "$t" "" "$to" ""; t=$R; built=1; continue; fi
+             p_pipe; k=$R
+             if isop :; then eat
+               if isop ']'; then eat; mkn SLICE "$t" "$k" "" ""; else p_pipe; to=$R; expect ']'; mkn SLICE "$t" "$k" "$to" ""; fi
+             else expect ']'; mkn IDX "$t" "$k" ""; fi
+             t=$R; built=1; continue;;
+        '?') eat
+             if ((built)); then
+               case ${NT[t]} in IDX) NC[t]=1;; ITER) NB[t]=1;; SLICE) ND[t]=1;; esac
+               built=0
+             else mkn TRY "$t" ""; t=$R; isexp=1; fi
+             continue;;
+      esac
+      break
+    fi
+    if [[ $TK == id && $TX == as && -z $noas ]]; then
+      eat; p_pattern; local pat=$R; expect '|'; p_pipe; mkn AS "$t" "$pat" "$R"; R=$R; LAST_EXP=1; return
+    fi
+    break
+  done
+  R=$t; LAST_EXP=$isexp
+}
+p_string() {      # at '"'; $1 = format name applied to interpolations
+  local fmt=${1:-text} lit= r c h h2 cp inter=0; local -a parts=()
+  PP=$((PP + 1)); LPP=-1
+  while :; do
+    r=${PS:PP}
+    if [[ $r =~ $RE_STRSEG ]] && [[ -n ${BASH_REMATCH[0]} ]]; then lit+=${BASH_REMATCH[0]}; PP=$((PP + ${#BASH_REMATCH[0]})); r=${PS:PP}; fi
+    c=${r:0:1}
+    case $c in
+      '"') PP=$((PP + 1)); LPP=-1; break;;
+      '\')
+        c=${r:1:1}; PP=$((PP + 2))
+        case $c in
+          '(') if [[ -n $lit ]]; then lit_str "$lit"; parts+=("$R"); lit=; fi
+               LPP=-1; p_pipe; local inner=$R; expect ')'; mkn FMTAP "$fmt" "$inner"; parts+=("$R"); inter=1;;
+          n) lit+=$'\n';; t) lit+=$'\t';; r) lit+=$'\r';; b) lit+=$'\b';; f) lit+=$'\f';;
+          /) lit+=/;; '\') lit+='\';; '"') lit+='"';;
+          u) h=${r:2:4}; [[ $h == [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] ]] || perr "invalid \\u escape"
+             PP=$((PP + 4)); cp=$((16#$h))
+             if ((cp >= 0xD800 && cp <= 0xDBFF)) && [[ ${r:6:2} == '\u' ]]; then
+               h2=${r:8:4}; if [[ $h2 == [dD][c-fC-F][0-9a-fA-F][0-9a-fA-F] ]]; then cp=$(( 0x10000 + ((cp - 0xD800) << 10) + (16#$h2 - 0xDC00) )); PP=$((PP + 6)); fi
+             fi
+             utf8 $cp; lit+=$R;;
+          *) perr "invalid escape '\\$c'";;
+        esac;;
+      '') perr "unterminated string";;
+    esac
+  done
+  if ((!inter)); then lit_str "$lit"; return; fi
+  if [[ -n $lit ]]; then lit_str "$lit"; parts+=("$R"); fi
+  mkn STR "${parts[*]}"
+}
+p_object() {
+  eat; local -a ents=(); local key val name
+  if isop '}'; then eat; mkn OBJ ""; return; fi
+  while :; do
+    lex
+    case $TK in
+      var) name=${TX:1}; eat; lit_str "$name"; key=$R
+           if isop :; then eat; p_objval; val=$R
+           elif [[ $name == __loc__ ]]; then loc_node; val=$R; lit_str __loc__; key=$R
+           else mkn VAR "$name"; val=$R; fi;;
+      id|num) [[ $TK == num ]] && perr "object keys must be strings"
+           name=$TX; eat; lit_str "$name"; key=$R
+           if isop :; then eat; p_objval; val=$R; else mkn ID; mkn IDX "$R" "$key"; val=$R; fi;;
+      str) p_string ""; key=$R
+           if isop :; then eat; p_objval; val=$R; else mkn ID; mkn IDX "$R" "$key"; val=$R; fi;;
+      fmt) eat; name=${TX:1}; lex; [[ $TK == str ]] || perr "bad object key"; p_string "$name"; key=$R
+           if isop :; then eat; p_objval; val=$R; else mkn ID; mkn IDX "$R" "$key"; val=$R; fi;;
+      op) [[ $TX == '(' ]] || perr "unexpected '$TX' in object construction"
+          eat; p_pipe; key=$R; expect ')'; expect :; p_objval; val=$R;;
+      *) perr "unexpected end of object";;
+    esac
+    ents+=("$key" "$val")
+    if isop ,; then eat; continue; fi
+    expect '}'; break
+  done
+  mkn OBJ "${ents[*]}"
+}
+p_objval() {
+  p_objterm; local l=$R
+  while isop '|'; do eat; p_objterm; mkn PIPE "$l" "$R"; l=$R; done
+  R=$l
+}
+p_objterm() {
+  if isop -; then eat; p_objterm; mkn NEG "$R"; return; fi
+  p_postfix; ((LAST_EXP)) && perr "unexpected expression in object construction (wrap it in parentheses)"
+}
+loc_node() {
+  local pre=${PS:0:PP} ln; ln=${pre//[!$'\n']/}
+  obj_new; local o=$R; mk_str "<top-level>"; obj_put $o file $R; mk_num $(( ${#ln} + 1 )); obj_put $o line $R
+  mkn LIT $o
+}
+p_pattern() {
+  lex
+  case $TK in
+    var) eat; mkn PV "${TX:1}";;
+    op)
+      if [[ $TX == '[' ]]; then
+        eat; local -a ps=()
+        while :; do p_pattern; ps+=("$R"); if isop ,; then eat; continue; fi; expect ']'; break; done
+        mkn PA "${ps[*]}"
+      elif [[ $TX == '{' ]]; then
+        eat; local -a es=(); local key var sub
+        while :; do
+          lex; var=- sub=-
+          case $TK in
+            var) var=${TX:1}; eat; lit_str "$var"; key=$R; if isop :; then eat; p_pattern; sub=$R; fi;;
+            id) lit_str "$TX"; key=$R; eat; expect :; p_pattern; sub=$R;;
+            str) p_string ""; key=$R; expect :; p_pattern; sub=$R;;
+            op) [[ $TX == '(' ]] || perr "bad object pattern"; eat; p_pipe; key=$R; expect ')'; expect :; p_pattern; sub=$R;;
+            *) perr "bad object pattern";;
+          esac
+          es+=("$key" "$var" "$sub")
+          if isop ,; then eat; continue; fi
+          expect '}'; break
+        done
+        mkn PO "${es[*]}"
+      else perr "bad pattern"; fi;;
+    *) perr "bad pattern";;
+  esac
+}
+p_primary() {
+  local pe=0 pi=0
+  lex
+  case $TK in
+    num) eat; numcanon "$TX"; mk_num "$R"; mkn LIT "$R";;
+    str) p_string "";;
+    fmt) eat; local f=${TX:1}; lex; if [[ $TK == str ]]; then p_string "$f"; else mkn FMT "$f"; fi;;
+    field) eat; lit_str "${TX:1}"; local k=$R; mkn ID; mkn IDX "$R" "$k" ""; pi=1;;
+    var) eat; if [[ $TX == '$__loc__' ]]; then loc_node; else mkn VAR "${TX:1}"; fi;;
+    op)
+      case $TX in
+        .) eat; if [[ ${PS:PP:1} == '"' ]]; then LPP=-1; lex; p_string ""; local k=$R; mkn ID; mkn IDX "$R" "$k" ""; pi=1; else mkn ID; fi;;
+        ..) eat; mkn CALL recurse 0 "";;
+        '(') eat; p_pipe; local e=$R; expect ')'; R=$e;;
+        '[') eat; if isop ']'; then eat; mkn ARR ""; else p_pipe; local e=$R; expect ']'; mkn ARR "$e"; fi;;
+        '{') p_object;;
+        *) perr "unexpected '$TX'";;
+      esac;;
+    id)
+      case $TX in
+        true) eat; mkn LIT 2;; false) eat; mkn LIT 1;; null) eat; mkn LIT 0;;
+        if) eat; p_ifrest; pe=1;;
+        try) eat; p_unary; local b=$R c=
+             if iskw catch; then eat; p_unary; c=$R; fi
+             mkn TRY "$b" "$c"; pe=1;;
+        reduce) eat; p_postfix 1; local src=$R; expect as; p_pattern; local pat=$R
+                expect '('; p_pipe; local init=$R; expect ';'; p_pipe; local upd=$R; expect ')'
+                mkn REDUCE "$src" "$pat" "$init" "$upd"; pe=1;;
+        foreach) eat; p_postfix 1; local src=$R; expect as; p_pattern; local pat=$R
+                 expect '('; p_pipe; local init=$R; expect ';'; p_pipe; local upd=$R ext=
+                 if isop ';'; then eat; p_pipe; ext=$R; fi
+                 expect ')'; mkn FOREACH "$src" "$pat" "$init" "$upd" "$ext"; pe=1;;
+        label) eat; lex; [[ $TK == var ]] || perr "expected \$name after label"; local nm=${TX:1}; eat
+               expect '|'; p_pipe; mkn LABEL "$nm" "$R"; pe=1;;
+        def) p_def; local d=$R; p_pipe; ND[d]=$R; R=$d; pe=1;;
+        break) eat; lex; [[ $TK == var ]] || perr "expected \$name after break"; eat; mkn BREAK "${TX:1}";;
+        then|elif|else|end|as|catch|and|or|import|include) perr "unexpected keyword '$TX'";;
+        *)
+          local name=$TX; eat
+          if [[ ${PS:PP:1} == '(' ]]; then
+            LPP=-1; lex; eat; local -a args=()
+            while :; do p_pipe; args+=("$R"); if isop ';'; then eat; continue; fi; expect ')'; break; done
+            mkn CALL "$name" "${#args[@]}" "${args[*]}"
+          else mkn CALL "$name" 0 ""; fi;;
+      esac;;
+    eof) perr "unexpected end of program";;
+  esac
+  PRIM_EXP=$pe PRIM_IDX=$pi
+}
+p_ifrest() {
+  p_pipe; local c=$R; expect then; p_pipe; local t=$R e=
+  if iskw elif; then eat; p_ifrest; e=$R
+  elif iskw else; then eat; p_pipe; e=$R; expect end
+  else expect end; fi
+  mkn IF "$c" "$t" "$e"
+}
+
+# ════════════════════════════════════════════════════════════════════
+# 6. EVALUATOR
+#   ev NODE INPUT ENV PATH LIMIT pushes every output of NODE onto the
+#   output stack S (values) / SP (paths) and returns 0, or 1 on error
+#   (ERRK=e with ERR=value, or ERRK=b with ERRL=label for `break`).
+#   PATH is '-' outside path expressions, a path array id while tracking
+#   paths, or '!' for a value that did not come from a path expression.
+#   LIMIT > 0 asks for at most that many outputs – it is what lets
+#   first/limit/label stop infinite generators like repeat or range.
+#   Outputs emitted before an error are kept, giving jq's streaming
+#   semantics (e.g. `try (1, error("x"), 2)` yields 1).
+# ════════════════════════════════════════════════════════════════════
+declare -a S=() SP=()
+declare -a EK=("") EKIND=("") EN=("") EE=("") EP=(-1) EV=("")
+declare -A PRE=() GV=()
+NEV=1 PRELUDE_TOP=0 PRELUDE_LOADED=0 LABELC=0 ERR=0 ERRK= ERRL=
+mk_arr; EMPTYP=$R
+
+mkenv() { EKIND[NEV]=$1; EK[NEV]=$2; EP[NEV]=$3; EN[NEV]=$4; EE[NEV]=$5; EV[NEV]=$6; R=$NEV; ((NEV++)); }
+lookup() {
+  local k=$1 e=$2
+  while ((e > PRELUDE_TOP)); do
+    if [[ ${EK[e]} == "$k" ]]; then R=$e; return 0; fi
+    e=${EP[e]}
+  done
+  R=${PRE[$k]:--1}
+  if [[ $R == -1 ]]; then [[ -n ${PRE_SRC[$k]} ]] || return 1; lazy_def "$k"; fi
+  return 0
+}
+fatal() { printf 'sift: error: %s\nsift: 1 compile error\n' "$1" >&2; flush_out; exit 3; }
+emit() { S+=("$1"); SP+=("$2"); }
+sub() {        # outVals outPaths node input env path [limit]
+  # every nesting level gets its own output stack (S_<depth>), because
+  # slicing a long shared Bash array is O(length) – it is a linked list
+  local -n __sv=$1 __sp=$2
+  local SDEPTH=$((SDEPTH + 1))
+  local -n S=S_$SDEPTH SP=SP_$SDEPTH
+  S=() SP=()
+  ev "$3" "$4" "$5" "$6" "${7:-0}"; local __rc=$?
+  __sv=("${S[@]}"); __sp=("${SP[@]}")
+  return $__rc
+}
+SDEPTH=0
+path_add() {   # path key → R
+  if [[ $1 == - ]]; then R=-; return; fi
+  arr_items "$1"; mk_arr "${AR[@]}" "$2"
+}
+trunc_json() { tojson "$1"; ((${#R} > 14)) && R=${R:0:11}...; }
+bad_path_access() { local kk; trunc_json "$2"; kk=$R; trunc_json "$1"; raise "Invalid path expression near attempt to access element $kk of $R"; }
+
+# fast path: evaluate a node that is known to yield exactly one value without
+# touching the output stack.  0 = R holds the value, 1 = error, 2 = not simple.
+sval() {
+  case ${NT[$1]} in
+    ID) R=$2;;
+    LIT) R=${NA[$1]};;
+    VAR) lookup "\$${NA[$1]}" "$3" || return 2; R=${EV[$R]};;
+    IDX) [[ -n ${NC[$1]} ]] && return 2
+         sval "${NA[$1]}" "$2" "$3" || return $?; local __t=$R
+         sval "${NB[$1]}" "$2" "$3" || return $?
+         index_val "$__t" "$R" || return 1;;
+    BIN) sval "${NC[$1]}" "$2" "$3" || return $?; local __r=$R
+         sval "${NB[$1]}" "$2" "$3" || return $?
+         binop "${NA[$1]}" "$R" "$__r" || return 1;;
+    CALL) [[ ${NB[$1]} == 0 ]] || return 2
+          lookup "${NA[$1]}/0" "$3" && return 2
+          case ${NA[$1]} in
+            not) if (($2 > 1)); then R=1; else R=2; fi;;
+            empty|error|input|debug|stderr|halt|now|env|builtins|input_filename|input_line_number) return 2;;
+            *) nat0 "${NA[$1]}" "$2"; return $?;;
+          esac;;
+    *) return 2;;
+  esac
+  return 0
+}
+vals() {       # outArray node input env → rc   (value mode)
+  local -n __o=$1
+  sval "$2" "$3" "$4"; local __r=$?
+  if ((__r == 0)); then __o=("$R"); return 0; fi
+  if ((__r == 1)); then __o=(); return 1; fi
+  local -a __p; sub "$1" __p "$2" "$3" "$4" -
+}
+
+ev() {
+  local n=$1 v=$2 e=$3 p=$4 lim=${5:-0} q=-
+  [[ $p != - ]] && q=!
+  case ${NT[n]} in
+  ID) S+=("$v"); SP+=("$p");;
+  LIT) S+=("${NA[n]}"); SP+=("$q");;
+  IDX)
+    local -a kv kp tv tp; local rcK rcT=0 k i
+    vals kv "${NB[n]}" "$v" "$e"; rcK=$?
+    if ((${#kv[@]})); then
+      if [[ ${NT[${NA[n]}]} == ID ]]; then tv=("$v") tp=("$p") rcT=0; else sub tv tp "${NA[n]}" "$v" "$e" "$p"; rcT=$?; fi
+      for k in "${kv[@]}"; do
+        for ((i=0; i<${#tv[@]}; i++)); do
+          [[ ${tp[i]} == ! ]] && { [[ -n ${NC[n]} ]] && continue; bad_path_access "${tv[i]}" "$k"; return 1; }
+          index_val "${tv[i]}" "$k" || { [[ -n ${NC[n]} ]] && continue; return 1; }
+          local r=$R; path_add "${tp[i]}" "$k"; emit "$r" "$R"
+        done
+        ((rcT)) && return 1
+      done
+    fi
+    return $rcK;;
+  SLICE)
+    local -a fv fp tov top tv tp; local rcF=0 rcT=0 rcX f t i
+    if [[ -n ${NB[n]} ]]; then vals fv "${NB[n]}" "$v" "$e"; rcF=$?; else fv=(0); fi
+    if [[ -n ${NC[n]} ]]; then vals tov "${NC[n]}" "$v" "$e"; rcT=$?; else tov=(0); fi
+    sub tv tp "${NA[n]}" "$v" "$e" "$p"; rcX=$?
+    for t in "${tov[@]}"; do
+      for f in "${fv[@]}"; do
+        obj_new; local so=$R; obj_put $so start "$f"; obj_put $so end "$t"
+        for ((i=0; i<${#tv[@]}; i++)); do
+          [[ ${tp[i]} == ! ]] && { [[ -n ${ND[n]} ]] && continue; bad_path_access "${tv[i]}" "$so"; return 1; }
+          index_val "${tv[i]}" "$so" || { [[ -n ${ND[n]} ]] && continue; return 1; }
+          local r=$R; path_add "${tp[i]}" "$so"; emit "$r" "$R"
+        done
+        ((rcX)) && return 1
+      done
+    done
+    ((rcF || rcT)) && return 1; return 0;;
+  ITER)
+    local -a tv tp; local rcT=0 t i j m pt
+    if [[ ${NT[${NA[n]}]} == ID ]]; then tv=("$v") tp=("$p"); else sub tv tp "${NA[n]}" "$v" "$e" "$p"; rcT=$?; fi
+    for ((j=0; j<${#tv[@]}; j++)); do
+      t=${tv[j]} pt=${tp[j]}
+      if [[ $pt == ! ]]; then [[ -n ${NB[n]} ]] && continue; trunc_json "$t"; raise "Invalid path expression near attempt to iterate through $R"; return 1; fi
+      case ${T[t]} in
+        a) m=${L[t]}
+           if [[ $pt == - ]]; then for ((i=0; i<m; i++)); do S+=("${C[$t:$i]}"); SP+=(-); done
+           else for ((i=0; i<m; i++)); do mk_num $i; path_add "$pt" "$R"; emit "${C[$t:$i]}" "$R"; done; fi;;
+        o) m=${L[t]}
+           if [[ $pt == - ]]; then for ((i=0; i<m; i++)); do S+=("${C[$t:$i]}"); SP+=(-); done
+           else for ((i=0; i<m; i++)); do mk_str "${K[$t:$i]}"; path_add "$pt" "$R"; emit "${C[$t:$i]}" "$R"; done; fi;;
+        *) [[ -n ${NB[n]} ]] && continue; desc "$t"; raise "Cannot iterate over $R"; return 1;;
+      esac
+    done
+    return $rcT;;
+  PIPE)
+    local -a av ap; local rcA i
+    if ((lim <= 0)); then
+      sub av ap "${NA[n]}" "$v" "$e" "$p"; rcA=$?
+      for ((i=0; i<${#av[@]}; i++)); do ev "${NB[n]}" "${av[i]}" "$e" "${ap[i]}" 0 || return 1; done
+      return $rcA
+    fi
+    local la=$lim b0=${#S[@]} got
+    while :; do
+      sub av ap "${NA[n]}" "$v" "$e" "$p" $la; rcA=$?
+      for ((i=0; i<${#av[@]}; i++)); do
+        got=$(( ${#S[@]} - b0 ))
+        ev "${NB[n]}" "${av[i]}" "$e" "${ap[i]}" $((lim - got)) || return 1
+        (( ${#S[@]} - b0 >= lim )) && return 0
+      done
+      ((rcA)) && return 1
+      ((${#av[@]} < la)) && return 0
+      S=("${S[@]:0:b0}"); SP=("${SP[@]:0:b0}"); la=$((la * 4))
+    done;;
+  COMMA)
+    local b0=${#S[@]}
+    ev "${NA[n]}" "$v" "$e" "$p" "$lim" || return 1
+    if ((lim > 0)); then
+      local got=$(( ${#S[@]} - b0 )); ((got >= lim)) && return 0
+      ev "${NB[n]}" "$v" "$e" "$p" $((lim - got)); return
+    fi
+    ev "${NB[n]}" "$v" "$e" "$p" 0;;
+  NEG)
+    local -a xv xp; local rc x
+    vals xv "${NA[n]}" "$v" "$e"; rc=$?
+    for x in "${xv[@]}"; do
+      [[ ${T[x]} == n ]] || { desc "$x"; raise "$R cannot be negated"; return 1; }
+      num_neg "${V[x]}"; mk_num "$R"; emit "$R" "$q"
+    done
+    return $rc;;
+  BIN)
+    local -a rv rp lv lp; local rcR rcL=0 r l
+    vals rv "${NC[n]}" "$v" "$e"; rcR=$?
+    if ((${#rv[@]})); then
+      vals lv "${NB[n]}" "$v" "$e"; rcL=$?
+      for r in "${rv[@]}"; do
+        for l in "${lv[@]}"; do binop "${NA[n]}" "$l" "$r" || return 1; emit "$R" "$q"; done
+        ((rcL)) && return 1
+      done
+    fi
+    return $rcR;;
+  AND|OR)
+    local -a lv lp rv rp; local rcL rcR=0 have=0 x y
+    vals lv "${NA[n]}" "$v" "$e"; rcL=$?
+    for x in "${lv[@]}"; do
+      if [[ ${NT[n]} == AND ]] && ((x <= 1)); then emit 1 "$q"; continue; fi
+      if [[ ${NT[n]} == OR ]] && ((x > 1)); then emit 2 "$q"; continue; fi
+      ((have)) || { vals rv "${NB[n]}" "$v" "$e"; rcR=$?; have=1; }
+      for y in "${rv[@]}"; do if ((y > 1)); then emit 2 "$q"; else emit 1 "$q"; fi; done
+      ((rcR)) && return 1
+    done
+    return $rcL;;
+  ALT)
+    local -a av ap; local rcA i cnt=0
+    sub av ap "${NA[n]}" "$v" "$e" "$p"; rcA=$?
+    for ((i=0; i<${#av[@]}; i++)); do ((av[i] > 1)) && { emit "${av[i]}" "${ap[i]}"; ((cnt++)); }; done
+    ((rcA)) && return 1
+    ((cnt)) || ev "${NB[n]}" "$v" "$e" "$p" "$lim";;
+  IF)
+    local -a cv cp; local rcC c
+    vals cv "${NA[n]}" "$v" "$e"; rcC=$?
+    for c in "${cv[@]}"; do
+      if ((c > 1)); then ev "${NB[n]}" "$v" "$e" "$p" "$lim" || return 1
+      elif [[ -n ${NC[n]} ]]; then ev "${NC[n]}" "$v" "$e" "$p" "$lim" || return 1
+      else emit "$v" "$p"; fi
+    done
+    return $rcC;;
+  TRY)
+    ev "${NA[n]}" "$v" "$e" "$p" "$lim" && return 0
+    [[ $ERRK == b ]] && return 1
+    if [[ -n ${NB[n]} ]]; then local ex=$ERR; ev "${NB[n]}" "$ex" "$e" "$q" "$lim"; return; fi
+    return 0;;
+  REDUCE)
+    local -a iv ip sv sp uv up; local rcI rcS acc s ne
+    vals iv "${NC[n]}" "$v" "$e"; rcI=$?
+    if ((${#iv[@]})); then vals sv "${NA[n]}" "$v" "$e"; rcS=$?; fi
+    for acc in "${iv[@]}"; do
+      for s in "${sv[@]}"; do
+        bind_pat "${NB[n]}" "$s" "$e" || return 1; ne=$R
+        sub uv up "${ND[n]}" "$acc" "$ne" - || return 1
+        if ((${#uv[@]})); then acc=${uv[-1]}; else acc=0; fi
+      done
+      ((rcS)) && return 1
+      emit "$acc" "$q"
+    done
+    return $rcI;;
+  FOREACH)
+    local -a iv ip sv sp uv up; local rcI rcS rcU acc s ne u b0=${#S[@]} ls=0
+    vals iv "${NC[n]}" "$v" "$e"; rcI=$?
+    ((lim > 0)) && ls=16
+    while :; do
+      if ((${#iv[@]})); then sub sv sp "${NA[n]}" "$v" "$e" - $ls; rcS=$?; fi
+      for acc in "${iv[@]}"; do
+        for s in "${sv[@]}"; do
+          bind_pat "${NB[n]}" "$s" "$e" || return 1; ne=$R
+          sub uv up "${ND[n]}" "$acc" "$ne" -; rcU=$?
+          for u in "${uv[@]}"; do
+            acc=$u
+            if [[ -n ${NE[n]} ]]; then ev "${NE[n]}" "$u" "$ne" "$q" 0 || return 1; else emit "$u" "$q"; fi
+          done
+          ((rcU)) && return 1
+          ((lim > 0 && ${#S[@]} - b0 >= lim)) && return 0
+        done
+        ((rcS)) && return 1
+      done
+      # with an output budget the source was only partly evaluated: widen and redo
+      if ((ls > 0 && ${#sv[@]} >= ls)); then
+        local j; for ((j=${#S[@]}-1; j>=b0; j--)); do unset "S[j]" "SP[j]"; done; ls=$((ls * 4)); continue
+      fi
+      break
+    done
+    return $rcI;;
+  AS)
+    local -a sv sp; local rcS s ne b0=${#S[@]} ls=0
+    ((lim > 0)) && ls=16
+    while :; do
+      sub sv sp "${NA[n]}" "$v" "$e" - $ls; rcS=$?
+      for s in "${sv[@]}"; do
+        bind_pat "${NB[n]}" "$s" "$e" || return 1; ne=$R
+        if ((lim > 0)); then
+          ev "${NC[n]}" "$v" "$ne" "$p" $((lim - (${#S[@]} - b0))) || return 1
+          (( ${#S[@]} - b0 >= lim )) && return 0
+        else ev "${NC[n]}" "$v" "$ne" "$p" 0 || return 1; fi
+      done
+      ((rcS)) && return 1
+      if ((ls > 0 && ${#sv[@]} >= ls)); then
+        local j; for ((j=${#S[@]}-1; j>=b0; j--)); do unset "S[j]" "SP[j]"; done; ls=$((ls * 4)); continue
+      fi
+      return 0
+    done;;
+  DEF)
+    mkenv d "${NA[n]}/${NE[n]}" "$e" "$n" "" ""; local f=$R; EE[f]=$f
+    ev "${ND[n]}" "$v" "$f" "$p" "$lim";;
+  CALL)
+    local key="${NA[n]}/${NB[n]}"
+    if lookup "$key" "$e"; then
+      local f=$R
+      case ${EKIND[f]} in
+        c) ev "${EN[f]}" "${v}" "${EE[f]}" "$p" "$lim"; return;;
+        f) emit "${EV[f]}" "$q"; return 0;;
+        d) call_def "$f" "$n" "$v" "$e" "$p" "$lim"; return;;
+      esac
+    fi
+    native "$key" "$n" "$v" "$e" "$p" "$lim";;
+  VAR)
+    if lookup "\$${NA[n]}" "$e"; then emit "${EV[$R]}" "$q"; return 0; fi
+    if [[ -n ${GV[${NA[n]}]+x} ]]; then emit "${GV[${NA[n]}]}" "$q"; return 0; fi
+    if [[ ${NA[n]} == ENV ]]; then build_env; GV[ENV]=$R; emit "$R" "$q"; return 0; fi
+    fatal "\$${NA[n]} is not defined";;
+  ARR)
+    if [[ -z ${NA[n]} ]]; then mk_arr; emit "$R" "$q"; return 0; fi
+    local -a av ap
+    vals av "${NA[n]}" "$v" "$e" || return 1
+    mk_arr "${av[@]}"; emit "$R" "$q";;
+  OBJ)
+    local -a ent=(${NA[n]})
+    if ((${#ent[@]} == 0)); then obj_new; emit "$R" "$q"; return 0; fi
+    obj_cart 0 "";;
+  STR)
+    local -a STR_PARTS=(${NA[n]}); local nparts=${#STR_PARTS[@]} i part
+    local -a strv=() strrc=()
+    for ((i=0; i<nparts; i++)); do
+      part=${STR_PARTS[i]}
+      if [[ ${NT[part]} == LIT ]]; then strv[i]=${NA[part]}; strrc[i]=0; continue; fi
+      local -a pv pp; vals pv "$part" "$v" "$e"; strrc[i]=$?; strv[i]="${pv[*]}"
+    done
+    str_enum $((nparts - 1)) "";;
+  FMTAP)
+    local -a xv xp; local rc x
+    vals xv "${NB[n]}" "$v" "$e"; rc=$?
+    for x in "${xv[@]}"; do fmt_apply "${NA[n]}" "$x" || return 1; mk_str "$R"; emit "$R" "$q"; done
+    return $rc;;
+  FMT) fmt_apply "${NA[n]}" "$v" || return 1; mk_str "$R"; emit "$R" "$q";;
+  LABEL)
+    local lid=$((++LABELC)); mkenv l "*${NA[n]}" "$e" "" "" "$lid"; local ne=$R rc
+    if ((lim > 0)); then
+      ev "${NB[n]}" "$v" "$ne" "$p" "$lim" && return 0
+      [[ $ERRK == b && $ERRL == "$lid" ]] && return 0; return 1
+    fi
+    local la=16 b0=${#S[@]}
+    while :; do
+      ev "${NB[n]}" "$v" "$ne" "$p" $la; rc=$?
+      if ((rc)); then [[ $ERRK == b && $ERRL == "$lid" ]] && return 0; return 1; fi
+      (( ${#S[@]} - b0 < la )) && return 0
+      S=("${S[@]:0:b0}"); SP=("${SP[@]:0:b0}"); la=$((la * 4))
+    done;;
+  BREAK)
+    lookup "*${NA[n]}" "$e" || fatal "\$*label-${NA[n]} is not defined"
+    ERRK=b; ERRL=${EV[$R]}; ERR=0; return 1;;
+  ASSIGN)
+    local op=${NA[n]} r; local -a rv rp
+    if [[ $op == '|=' ]]; then modify "${NB[n]}" "$v" "$e" '|=' "${NC[n]}" || return 1; emit "$R" "$q"; return 0; fi
+    vals rv "${NC[n]}" "$v" "$e"; local rcR=$?
+    for r in "${rv[@]}"; do
+      if [[ $op == = ]]; then
+        paths_of "${NB[n]}" "$v" "$e" || return 1
+        local acc=$v pa; for pa in "${PL[@]}"; do setpath_val "$acc" "$pa" 0 "$r" || return 1; acc=$R; done
+        emit "$acc" "$q"
+      else modify "${NB[n]}" "$v" "$e" "${op%=}" "$r" || return 1; emit "$R" "$q"; fi
+    done
+    return $rcR;;
+  *) fatal "internal: unknown node ${NT[n]}";;
+  esac
+}
+
+call_def() {
+  local f=$1 n=$2 v=$3 e=$4 p=$5 lim=$6
+  local d=${EN[f]}; local -a ps=(${NB[d]}) as=(${NC[n]}) vp=(); local ne=${EE[f]} i
+  for ((i=0; i<${#ps[@]}; i++)); do
+    if [[ ${ps[i]} == '$'* ]]; then vp+=($i)
+    else mkenv c "${ps[i]}/0" "$ne" "${as[i]}" "$e" ""; ne=$R; fi
+  done
+  if ((${#vp[@]} == 0)); then ev "${NC[d]}" "$v" "$ne" "$p" "$lim"; return; fi
+  bind_vparams 0 "$ne"
+}
+bind_vparams() {   # sees call_def's locals through dynamic scope
+  local k=$1 ne=$2
+  if ((k == ${#vp[@]})); then ev "${NC[d]}" "$v" "$ne" "$p" "$lim"; return; fi
+  local i=${vp[k]}; local nm=${ps[i]#\$} x rc; local -a xv xp
+  vals xv "${as[i]}" "$v" "$e"; rc=$?
+  for x in "${xv[@]}"; do
+    mkenv v "\$$nm" "$ne" "" "" "$x"; mkenv f "$nm/0" "$R" "" "" "$x"
+    bind_vparams $((k + 1)) "$R" || return 1
+  done
+  return $rc
+}
+bind_pat() {   # pattern value env → R new env
+  local pn=$1 x=$2 e=$3
+  case ${NT[pn]} in
+    PV) mkenv v "\$${NA[pn]}" "$e" "" "" "$x";;
+    PA) local -a ps=(${NA[pn]}); local i ne=$e
+        for ((i=0; i<${#ps[@]}; i++)); do
+          if [[ ${T[x]} != N && ${T[x]} != a ]]; then desc_type "$x"; raise "Cannot index $R with number"; return 1; fi
+          mk_num $i; index_val "$x" "$R" || return 1
+          bind_pat "${ps[i]}" "$R" "$ne" || return 1; ne=$R
+        done
+        R=$ne;;
+    PO) local -a es=(${NA[pn]}); local i ne=$e kv kp key y; local -a kv kp
+        for ((i=0; i<${#es[@]}; i+=3)); do
+          vals kv "${es[i]}" "$x" "$ne" || return 1
+          key=${kv[0]}
+          [[ ${T[key]} == s ]] || { desc "$key"; raise "Cannot index object with ${R%% *}"; return 1; }
+          index_val "$x" "$key" || return 1; y=$R
+          if [[ ${es[i+1]} != - ]]; then mkenv v "\$${es[i+1]}" "$ne" "" "" "$y"; ne=$R; fi
+          if [[ ${es[i+2]} != - ]]; then bind_pat "${es[i+2]}" "$y" "$ne" || return 1; ne=$R; fi
+        done
+        R=$ne;;
+  esac
+}
+desc_type() { tname "$1"; }
+str_enum() {   # i suffix — lazily enumerate interpolation parts, last part outermost (like jq's + chain)
+  local i=$1 suf=$2 x
+  if ((i < 0)); then mk_str "$suf"; emit "$R" "$q"; return 0; fi
+  local -a xs=(${strv[i]})
+  for x in "${xs[@]}"; do str_enum $((i - 1)) "${V[x]}$suf" || return 1; done
+  if ((strrc[i])); then return 1; fi
+  return 0
+}
+obj_cart() {   # sees ev's locals ent v e q through dynamic scope
+  local i=$1 acc=$2
+  if ((i == ${#ent[@]})); then
+    obj_new; local o=$R j; local -a kvs=($acc)
+    for ((j=0; j<${#kvs[@]}; j+=2)); do obj_put $o "${V[${kvs[j]}]}" "${kvs[j+1]}"; done
+    emit "$o" "$q"; return 0
+  fi
+  local -a kv kp vv vp; local rcK rcV=0 kx vx have=0
+  vals kv "${ent[i]}" "$v" "$e"; rcK=$?
+  for kx in "${kv[@]}"; do
+    [[ ${T[kx]} == s ]] || { desc "$kx"; raise "Cannot use $R as object key"; return 1; }
+    ((have)) || { vals vv "${ent[i+1]}" "$v" "$e"; rcV=$?; have=1; }
+    for vx in "${vv[@]}"; do obj_cart $((i + 2)) "$acc $kx $vx" || return 1; done
+    ((rcV)) && return 1
+  done
+  return $rcK
+}
+paths_of() {   # node input env → PL array of path ids
+  local -a pv pp; local i
+  sub pv pp "$1" "$2" "$3" "$EMPTYP" || return 1
+  for ((i=0; i<${#pp[@]}; i++)); do
+    if [[ ${pp[i]} == ! ]]; then trunc_json "${pv[i]}"; raise "Invalid path expression with result $R"; return 1; fi
+  done
+  PL=("${pp[@]}")
+}
+modify() {     # lhs input env kind arg → R   (jq 1.7 _modify: deletions applied at the end)
+  local lhs=$1 v=$2 e=$3 kind=$4 arg=$5 acc=$2 pa cur nv; local -a del=() uv up paths
+  paths_of "$lhs" "$v" "$e" || return 1; paths=("${PL[@]}")
+  for pa in "${paths[@]}"; do
+    getpath_val "$acc" "$pa" || return 1; cur=$R
+    case $kind in
+      '|=') sub uv up "$arg" "$cur" "$e" - || { ((${#uv[@]})) || return 1; }
+            if ((${#uv[@]})); then nv=${uv[0]}; else del+=("$pa"); continue; fi;;
+      '//') if ((cur > 1)); then nv=$cur; else nv=$arg; fi;;
+      *) binop "$kind" "$cur" "$arg" || return 1; nv=$R;;
+    esac
+    setpath_val "$acc" "$pa" 0 "$nv" || return 1; acc=$R
+  done
+  if ((${#del[@]})); then mk_arr "${del[@]}"; delpaths_val "$acc" "$R" || return 1; acc=$R; fi
+  R=$acc
+}
+
+# ════════════════════════════════════════════════════════════════════
+#    INDEXING, SLICING AND PATHS
+# ════════════════════════════════════════════════════════════════════
+slice_bounds() {   # len startVal endVal → SB_S SB_E
+  local len=$1 s=$2 t=$3
+  if [[ ${T[s]} != N && ${T[s]} != n ]] || [[ ${T[t]} != N && ${T[t]} != n ]]; then
+    raise "Start and end indices of an array slice must be numbers"; return 1; fi
+  if [[ ${T[s]} == N ]]; then SB_S=0; else num_floorint "${V[s]}"; SB_S=$R; fi
+  if [[ ${T[t]} == N ]]; then SB_E=$len; else num_ceilint "${V[t]}"; SB_E=$R; fi
+  ((SB_S < 0)) && SB_S=$((SB_S + len)); ((SB_E < 0)) && SB_E=$((SB_E + len))
+  ((SB_S < 0)) && SB_S=0; ((SB_S > len)) && SB_S=$len
+  ((SB_E > len)) && SB_E=$len; ((SB_E < SB_S)) && SB_E=$SB_S
+  return 0
+}
+slice_key() {      # slice object → SKS SKE (value ids)
+  local i=${KI["$1:start"]} j=${KI["$1:end"]}
+  if [[ -z $i || -z $j ]]; then raise "Array/string slice indices must be integers"; return 1; fi
+  SKS=${C[$1:$i]} SKE=${C[$1:$j]}
+}
+index_val() {      # container key → R
+  local t=$1 k=$2 i n
+  case ${T[t]} in
+    N) case ${T[k]} in s|n|o) R=0; return 0;; esac;;
+    o) if [[ ${T[k]} == s ]]; then i=${KI["$t:${V[k]}"]}; if [[ -n $i ]]; then R=${C[$t:$i]}; else R=0; fi; return 0; fi;;
+    a) n=${L[t]}
+       case ${T[k]} in
+         n) num_floorint "${V[k]}"; i=$R; ((i < 0)) && i=$((i + n))
+            if ((i < 0 || i >= n)); then R=0; else R=${C[$t:$i]}; fi; return 0;;
+         o) slice_key "$k" || return 1; slice_bounds "$n" "$SKS" "$SKE" || return 1
+            local -a it=(); for ((i=SB_S; i<SB_E; i++)); do it+=("${C[$t:$i]}"); done
+            mk_arr "${it[@]}"; return 0;;
+         a) arr_indices "$t" "$k"; return 0;;
+       esac;;
+    s) if [[ ${T[k]} == o ]]; then
+         slice_key "$k" || return 1; cplen "${V[t]}"; slice_bounds "$R" "$SKS" "$SKE" || return 1
+         str_slice "${V[t]}" $SB_S $((SB_E - SB_S)); mk_str "$R"; return 0
+       fi;;
+  esac
+  local tn; tname "$t"; tn=$R
+  if [[ ${T[k]} == s ]]; then raise "Cannot index $tn with string \"${V[k]}\""; else tname "$k"; raise "Cannot index $tn with $R"; fi
+}
+arr_indices() {    # positions where sub-array k occurs in t
+  local t=$1 k=$2 n=${L[$1]} m=${L[$2]} i j ok; local -a res=()
+  if ((m == 0)); then mk_arr; return; fi
+  for ((i=0; i+m<=n; i++)); do
+    ok=1
+    for ((j=0; j<m; j++)); do val_eq "${C[$t:$((i+j))]}" "${C[$k:$j]}" || { ok=0; break; }; done
+    ((ok)) && { mk_num $i; res+=("$R"); }
+  done
+  mk_arr "${res[@]}"
+}
+getpath_val() {    # value path → R
+  local cur=$1 pa=$2 i n
+  [[ ${T[pa]} == a ]] || { raise "Path must be specified as an array"; return 1; }
+  n=${L[pa]}
+  for ((i=0; i<n; i++)); do
+    ((cur == 0)) && { R=0; return 0; }
+    index_val "$cur" "${C[$pa:$i]}" || return 1; cur=$R
+  done
+  R=$cur
+}
+setkey() {         # container key newval → R
+  local v=$1 k=$2 nv=$3 i n tn
+  case ${T[k]} in
+    s) if [[ ${T[v]} == N ]]; then obj_new; obj_put $R "${V[k]}" "$nv"; return 0
+       elif [[ ${T[v]} == o ]]; then obj_copy "$v"; local o=$R; obj_put $o "${V[k]}" "$nv"; R=$o; return 0; fi
+       tname "$v"; raise "Cannot index $R with string \"${V[k]}\""; return 1;;
+    n) if [[ ${T[v]} != N && ${T[v]} != a ]]; then tname "$v"; raise "Cannot index $R with number"; return 1; fi
+       n=0; [[ ${T[v]} == a ]] && n=${L[v]}
+       num_floorint "${V[k]}"; i=$R
+       if ((i < 0)); then i=$((i + n)); ((i < 0)) && { raise "Out of bounds negative array index"; return 1; }; fi
+       local -a it=(); local j
+       for ((j=0; j<n; j++)); do it[j]=${C[$v:$j]}; done
+       for ((j=n; j<i; j++)); do it[j]=0; done
+       it[i]=$nv; mk_arr "${it[@]}"; return 0;;
+    o) if [[ ${T[v]} == s ]]; then raise "Cannot update string slices"; return 1; fi
+       if [[ ${T[v]} != N && ${T[v]} != a ]]; then tname "$v"; raise "Cannot update field at object index of $R"; return 1; fi
+       [[ ${T[nv]} == a ]] || { raise "A slice of an array can only be assigned another array"; return 1; }
+       n=0; [[ ${T[v]} == a ]] && n=${L[v]}
+       slice_key "$k" || return 1; slice_bounds "$n" "$SKS" "$SKE" || return 1
+       local -a it=(); local j
+       for ((j=0; j<SB_S; j++)); do it+=("${C[$v:$j]}"); done
+       for ((j=0; j<${L[nv]}; j++)); do it+=("${C[$nv:$j]}"); done
+       for ((j=SB_E; j<n; j++)); do it+=("${C[$v:$j]}"); done
+       mk_arr "${it[@]}"; return 0;;
+  esac
+  tname "$v"; tn=$R; tname "$k"
+  if [[ $R == array && $tn == array ]]; then raise "Cannot update field at array index of array"; else raise "Cannot update field at object index of $tn"; fi
+}
+setpath_val() {    # value path index newval → R
+  local v=$1 pa=$2 i=$3 nv=$4
+  if ((i == 0)) && [[ ${T[pa]} != a ]]; then raise "Path must be specified as an array"; return 1; fi
+  if ((i >= L[pa])); then R=$nv; return 0; fi
+  local k=${C[$pa:$i]} child
+  if [[ ${T[v]} == a && ${T[k]} == n ]]; then
+    num_floorint "${V[k]}"; local ix=$R; ((ix < 0)) && ix=$((ix + L[v]))
+    if ((ix < 0)); then raise "Out of bounds negative array index"; return 1; fi
+    if ((ix < L[v])); then child=${C[$v:$ix]}; else child=0; fi
+  else
+    index_val "$v" "$k" || return 1; child=$R
+  fi
+  setpath_val "$child" "$pa" $((i + 1)) "$nv" || return 1
+  setkey "$v" "$k" "$R"
+}
+delkey() {         # container key → R
+  local v=$1 k=$2 i n j
+  case ${T[v]} in
+    N) R=0; return 0;;
+    o) if [[ ${T[k]} != s ]]; then tname "$k"; raise "Cannot delete field at object index of $R"; return 1; fi
+       i=${KI["$v:${V[k]}"]}; [[ -z $i ]] && { R=$v; return 0; }
+       obj_new; local o=$R; n=${L[v]}
+       for ((j=0; j<n; j++)); do ((j == i)) && continue; obj_put $o "${K[$v:$j]}" "${C[$v:$j]}"; done
+       R=$o; return 0;;
+    a) n=${L[v]}
+       case ${T[k]} in
+         n) num_floorint "${V[k]}"; i=$R
+            if ((i < 0)); then i=$((i + n)); ((i < 0)) && { raise "Out of bounds negative array index"; return 1; }; fi
+            ((i >= n)) && { R=$v; return 0; }
+            local -a it=(); for ((j=0; j<n; j++)); do ((j == i)) || it+=("${C[$v:$j]}"); done
+            mk_arr "${it[@]}"; return 0;;
+         o) slice_key "$k" || return 1; slice_bounds "$n" "$SKS" "$SKE" || return 1
+            local -a it=(); for ((j=0; j<n; j++)); do ((j >= SB_S && j < SB_E)) || it+=("${C[$v:$j]}"); done
+            mk_arr "${it[@]}"; return 0;;
+         *) tname "$k"; raise "Cannot delete $R element of array"; return 1;;
+       esac;;
+  esac
+  tname "$v"; raise "Cannot delete fields from $R"
+}
+delpath() {        # value path index → R
+  local v=$1 pa=$2 i=$3 left=$((L[$2] - $3))
+  if ((left <= 0)); then R=0; return 0; fi
+  local k=${C[$pa:$i]}
+  if ((left == 1)); then delkey "$v" "$k"; return; fi
+  index_val "$v" "$k" || return 1; local child=$R
+  if ((child == 0)); then R=$v; return 0; fi
+  delpath "$child" "$pa" $((i + 1)) || return 1
+  setkey "$v" "$k" "$R"
+}
+delpaths_val() {   # value arrayOfPaths → R
+  [[ ${T[$2]} == a ]] || { raise "Paths must be specified as an array"; return 1; }
+  arr_items "$2"; local -a ps=("${AR[@]}"); local acc=$1 i
+  for i in "${ps[@]}"; do [[ ${T[i]} == a ]] || { raise "Path must be specified as an array"; return 1; }; done
+  msort val_gt ps
+  for ((i=${#ps[@]}-1; i>=0; i--)); do delpath "$acc" "${ps[i]}" 0 || return 1; acc=$R; done
+  R=$acc
+}
+
+# ════════════════════════════════════════════════════════════════════
+#    ARITHMETIC AND COMPARISON OPERATORS
+# ════════════════════════════════════════════════════════════════════
+binerr() { local a b; desc "$2"; a=$R; desc "$3"; b=$R; raise "$a and $b $1"; }
+binop() {          # op a b → R
+  local op=$1 a=$2 b=$3 ta=${T[$2]} tb=${T[$3]}
+  case $op in
+    +) if [[ $ta == N ]]; then R=$b; return 0; fi
+       if [[ $tb == N ]]; then R=$a; return 0; fi
+       if [[ $ta != "$tb" ]]; then binerr "cannot be added" "$a" "$b"; return 1; fi
+       case $ta in
+         n) num_add "${V[a]}" "${V[b]}"; mk_num "$R";;
+         s) mk_str "${V[a]}${V[b]}";;
+         a) local -a x y; arr_items "$a"; x=("${AR[@]}"); arr_items "$b"; mk_arr "${x[@]}" "${AR[@]}";;
+         o) obj_copy "$a"; local o=$R i; for ((i=0; i<L[b]; i++)); do obj_put $o "${K[$b:$i]}" "${C[$b:$i]}"; done; R=$o;;
+         *) binerr "cannot be added" "$a" "$b"; return 1;;
+       esac;;
+    -) if [[ $ta == n && $tb == n ]]; then num_sub "${V[a]}" "${V[b]}"; mk_num "$R"
+       elif [[ $ta == a && $tb == a ]]; then
+         local -a res=(); local i j keep
+         for ((i=0; i<L[a]; i++)); do
+           keep=1; for ((j=0; j<L[b]; j++)); do val_eq "${C[$a:$i]}" "${C[$b:$j]}" && { keep=0; break; }; done
+           ((keep)) && res+=("${C[$a:$i]}")
+         done
+         mk_arr "${res[@]}"
+       else binerr "cannot be subtracted" "$a" "$b"; return 1; fi;;
+    '*') if [[ $ta == n && $tb == n ]]; then num_mul "${V[a]}" "${V[b]}"; mk_num "$R"
+       elif [[ ($ta == s && $tb == n) || ($ta == n && $tb == s) ]]; then
+         local s=${V[a]} m=${V[b]}; [[ $ta == n ]] && { s=${V[b]}; m=${V[a]}; }
+         num_cmp "$m" 0; if ((R < 0)); then R=0; return 0; fi
+         num_toint "$m"; local c=$R r=
+         ((c > 100000000)) && c=100000000
+         while ((c > 0)); do r+=$s; ((c--)); done
+         mk_str "$r"
+       elif [[ $ta == o && $tb == o ]]; then deep_merge "$a" "$b"
+       else binerr "cannot be multiplied" "$a" "$b"; return 1; fi;;
+    /) if [[ $ta == n && $tb == n ]]; then
+         num_cmp "${V[b]}" 0; if ((R == 0)); then binerr "cannot be divided because the divisor is zero" "$a" "$b"; return 1; fi
+         num_div "${V[a]}" "${V[b]}"; mk_num "$R"
+       elif [[ $ta == s && $tb == s ]]; then str_split "${V[a]}" "${V[b]}"
+       else binerr "cannot be divided" "$a" "$b"; return 1; fi;;
+    %) if [[ $ta == n && $tb == n ]]; then
+         num_toint "${V[a]}"; local x=$R; num_toint "${V[b]}"; local y=$R
+         if ((y == 0)); then binerr "cannot be divided (remainder) because the divisor is zero" "$a" "$b"; return 1; fi
+         fmt_int $((x % y)); mk_num "$R"
+       else binerr "cannot be divided (remainder)" "$a" "$b"; return 1; fi;;
+    ==) cmp_val "$a" "$b"; mk_bool $((R == 0));;
+    !=) cmp_val "$a" "$b"; mk_bool $((R != 0));;
+    '<') cmp_val "$a" "$b"; mk_bool $((R < 0));;
+    '<=') cmp_val "$a" "$b"; mk_bool $((R <= 0));;
+    '>') cmp_val "$a" "$b"; mk_bool $((R > 0));;
+    '>=') cmp_val "$a" "$b"; mk_bool $((R >= 0));;
+  esac
+  return 0
+}
+deep_merge() {
+  local a=$1 b=$2 i k j av; obj_copy "$a"; local o=$R
+  for ((i=0; i<L[b]; i++)); do
+    k=${K[$b:$i]} j=${KI["$a:$k"]}
+    if [[ -n $j ]]; then av=${C[$a:$j]}; else av=; fi
+    if [[ -n $av && ${T[av]} == o && ${T[${C[$b:$i]}]} == o ]]; then deep_merge "$av" "${C[$b:$i]}"; obj_put $o "$k" "$R"
+    else obj_put $o "$k" "${C[$b:$i]}"; fi
+  done
+  R=$o
+}
+str_split() {      # s sep → R array
+  local s=$1 sep=$2; local -a parts=() ids=(); local x
+  if [[ -z $s ]]; then mk_arr; return; fi
+  if [[ -z $sep ]]; then str_chars "$s"; parts=("${CH[@]}")
+  else
+    while [[ $s == *"$sep"* ]]; do parts+=("${s%%"$sep"*}"); s=${s#*"$sep"}; done
+    parts+=("$s")
+  fi
+  for x in "${parts[@]}"; do mk_str "$x"; ids+=("$R"); done
+  mk_arr "${ids[@]}"
+}
+contains_rec() {   # a b → status
+  local a=$1 b=$2 i j k
+  [[ ${T[a]} == "${T[b]}" ]] || return 1
+  case ${T[a]} in
+    o) for ((i=0; i<L[b]; i++)); do
+         k=${K[$b:$i]} j=${KI["$a:$k"]}
+         [[ -n $j ]] || return 1
+         contains_rec "${C[$a:$j]}" "${C[$b:$i]}" || return 1
+       done; return 0;;
+    a) for ((i=0; i<L[b]; i++)); do
+         local found=0
+         for ((j=0; j<L[a]; j++)); do contains_rec "${C[$a:$j]}" "${C[$b:$i]}" && { found=1; break; }; done
+         ((found)) || return 1
+       done; return 0;;
+    s) [[ ${V[a]} == *"${V[b]}"* ]];;
+    *) val_eq "$a" "$b";;
+  esac
+}
+
+# ════════════════════════════════════════════════════════════════════
+# 7. BUILTINS
+# ════════════════════════════════════════════════════════════════════
+B64=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/
+declare -A B64I=(); for ((i=0; i<64; i++)); do B64I[${B64:i:1}]=$i; done; unset i
+b64enc() {
+  local s=$1 n=${#1} i a b c o=
+  for ((i=0; i+2<n; i+=3)); do
+    ord "${s:i:1}"; a=$R; ord "${s:i+1:1}"; b=$R; ord "${s:i+2:1}"; c=$R
+    o+=${B64:a>>2:1}${B64:((a&3)<<4)|(b>>4):1}${B64:((b&15)<<2)|(c>>6):1}${B64:c&63:1}
+  done
+  if ((n - i == 1)); then ord "${s:i:1}"; a=$R; o+=${B64:a>>2:1}${B64:(a&3)<<4:1}==
+  elif ((n - i == 2)); then ord "${s:i:1}"; a=$R; ord "${s:i+1:1}"; b=$R; o+=${B64:a>>2:1}${B64:((a&3)<<4)|(b>>4):1}${B64:(b&15)<<2:1}=; fi
+  R=$o
+}
+byte() { if (($1 == 0)); then R=$'\xc0\x80'; else printf -v R "\\x%02x" "$1"; printf -v R "$R"; fi; }
+b64dec() {         # → R, or status 1 / 2 for invalid data / trailing byte
+  local s=${1%%=*} n i acc=0 bits=0 o= c
+  [[ ${1#"$s"} == *[!=]* ]] && return 1
+  n=${#s}
+  for ((i=0; i<n; i++)); do
+    c=${s:i:1}; [[ -n ${B64I[$c]+x} ]] || return 1
+    acc=$(( (acc << 6) | B64I[$c] )); bits=$((bits + 6))
+    if ((bits >= 8)); then bits=$((bits - 8)); byte $(( (acc >> bits) & 255 )); o+=$R; acc=$(( acc & ((1 << bits) - 1) )); fi
+  done
+  ((n % 4 == 1)) && return 2
+  R=$o
+}
+fmt_apply() {      # format value → R string
+  local f=$1 x=$2 s i c h
+  case $f in
+    text) tostr "$x";;
+    json) tojson "$x";;
+    html) tostr "$x"; s=$R; s=${s//&/&amp;}; s=${s//</&lt;}; s=${s//>/&gt;}; s=${s//\'/&apos;}; s=${s//\"/&quot;}; R=$s;;
+    uri) tostr "$x"; s=$R; local o=
+         for ((i=0; i<${#s}; i++)); do c=${s:i:1}
+           if [[ $c == [A-Za-z0-9._~-] ]]; then o+=$c; else ord "$c"; printf -v h %%%02X "$R"; o+=$h; fi
+         done; R=$o;;
+    csv|tsv)
+      if [[ ${T[x]} != a ]]; then desc "$x"; raise "$R cannot be $f-formatted, only array"; return 1; fi
+      local -a cells=(); local y
+      for ((i=0; i<L[x]; i++)); do
+        y=${C[$x:$i]}
+        case ${T[y]} in
+          n) cells+=("${V[y]}");;
+          B) cells+=(true);; F) cells+=(false);; N) cells+=("");;
+          s) s=${V[y]}
+             if [[ $f == csv ]]; then cells+=("\"${s//\"/\"\"}\"")
+             else s=${s//\\/\\\\}; s=${s//$'\t'/\\t}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}; cells+=("$s"); fi;;
+          *) desc "$y"; raise "$R is not valid in a csv row"; return 1;;
+        esac
+      done
+      local sep=,; [[ $f == tsv ]] && sep=$'\t'
+      local IFS=$sep; R="${cells[*]}";;
+    sh)
+      local -a items=(); local y o=
+      if [[ ${T[x]} == a ]]; then for ((i=0; i<L[x]; i++)); do items+=("${C[$x:$i]}"); done; else items=("$x"); fi
+      for y in "${items[@]}"; do
+        case ${T[y]} in
+          s) s=${V[y]}; s="'${s//\'/\'\\\'\'}'";;
+          a|o) desc "$y"; raise "$R can not be escaped for shell"; return 1;;
+          *) tojson "$y"; s=$R;;
+        esac
+        [[ -n $o ]] && o+=' '; o+=$s
+      done; R=$o;;
+    base64) tostr "$x"; b64enc "$R";;
+    base64d) tostr "$x"; s=$R; b64dec "$s"; local rc=$?
+             if ((rc == 1)); then desc "$x"; raise "$R is not valid base64 data"; return 1; fi
+             if ((rc == 2)); then desc "$x"; raise "$R trailing base64 byte found"; return 1; fi;;
+    *) raise "$f is not a valid format"; return 1;;
+  esac
+  return 0
+}
+
+build_env() {
+  obj_new; local o=$R k IFS=$'\n'; local -a ks=($(compgen -e))
+  for k in "${ks[@]}"; do mk_str "${!k}"; obj_put $o "$k" "$R"; done
+  R=$o
+}
+civil_from_days() {   # days since epoch → CY CM CD
+  local z=$(($1 + 719468)); local era=$(( (z >= 0 ? z : z - 146096) / 146097 ))
+  local doe=$((z - era * 146097)); local yoe=$(( (doe - doe/1460 + doe/36524 - doe/146096) / 365 ))
+  local y=$((yoe + era * 400)) doy=$((doe - (365*yoe + yoe/4 - yoe/100))); local mp=$(( (5*doy + 2) / 153 ))
+  CD=$((doy - (153*mp + 2)/5 + 1)); CM=$(( mp < 10 ? mp + 3 : mp - 9 )); CY=$(( CM <= 2 ? y + 1 : y ))
+}
+days_from_civil() {   # y m d → R
+  local y=$1 m=$2 d=$3; ((m <= 2)) && ((y--))
+  local era=$(( (y >= 0 ? y : y - 399) / 400 )); local yoe=$((y - era * 400))
+  local doy=$(( (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1 )); local doe=$((yoe * 365 + yoe/4 - yoe/100 + doy))
+  R=$((era * 146097 + doe - 719468))
+}
+to_broken() {      # value (number or broken-down array) → BT array
+  local x=$1
+  if [[ ${T[x]} == n ]]; then
+    num_floorint "${V[x]}"; local t=$R; local d=$(( (t >= 0 ? t : t - 86399) / 86400 )); local s=$((t - d*86400))
+    civil_from_days $d
+    local yd; days_from_civil $CY 1 1; yd=$((d - R))
+    BT=($CY $((CM-1)) $CD $((s/3600)) $((s%3600/60)) $((s%60)) $(( ((d % 7) + 11) % 7 )) $yd)
+    return 0
+  elif [[ ${T[x]} == a ]]; then
+    local i; BT=(); for ((i=0; i<8 && i<L[x]; i++)); do num_floorint "${V[${C[$x:$i]}]}"; BT+=("$R"); done; return 0
+  fi
+  raise "strftime/1 requires parsed datetime inputs"
+}
+broken_to_epoch() { days_from_civil "${BT[0]}" $((BT[1] + 1)) "${BT[2]}"; R=$((R*86400 + BT[3]*3600 + BT[4]*60 + BT[5])); }
+
+declare -a INQ=()
+INQ_I=0
+LAZYIN=0
+next_input() {     # → R, status 1 at end
+  if ((LAZYIN)); then LAZYIN=0; local t=; IFS= read -r -d '' t; jload "$t"; fi
+  if ((JPOS + JI < JINL)) && ! jeof; then
+    jvalue || { input_error "$JERR"; return 1; }; return 0
+  fi
+  return 1
+}
+
+native() {
+  local key=$1 n=$2 v=$3 e=$4 p=$5 lim=$6 q=-
+  [[ $p != - ]] && q=!
+  local -a A=(${NC[n]}) xv xp yv yp zv zp; local rc=0 x y z i
+  case $key in
+    empty/0) return 0;;
+    error/0) ERR=$v; ERRK=e; return 1;;
+    error/1) vals xv "${A[0]}" "$v" "$e"; rc=$?
+             ((${#xv[@]})) && { ERR=${xv[0]}; ERRK=e; return 1; }; return $rc;;
+    not/0) if ((v > 1)); then emit 1 "$q"; else emit 2 "$q"; fi;;
+    path/1)
+      sub xv xp "${A[0]}" "$v" "$e" "$EMPTYP" "$lim"; rc=$?
+      for ((i=0; i<${#xv[@]}; i++)); do
+        if [[ ${xp[i]} == ! ]]; then trunc_json "${xv[i]}"; raise "Invalid path expression with result $R"; return 1; fi
+        emit "${xp[i]}" "$q"
+      done
+      return $rc;;
+    getpath/1)
+      vals xv "${A[0]}" "$v" "$e"; rc=$?
+      for x in "${xv[@]}"; do
+        getpath_val "$v" "$x" || return 1
+        y=$R
+        if [[ $p == - ]]; then emit "$y" -
+        elif [[ $p == ! ]]; then bad_path_access "$v" "$x"; return 1
+        else arr_items "$p"; local -a pp=("${AR[@]}"); arr_items "$x"; mk_arr "${pp[@]}" "${AR[@]}"; emit "$y" "$R"; fi
+      done
+      return $rc;;
+    first/1)
+      sub xv xp "${A[0]}" "$v" "$e" "$p" 1; rc=$?
+      if ((${#xv[@]})); then emit "${xv[0]}" "${xp[0]}"; return 0; fi
+      return $rc;;
+    limit/2)
+      vals yv "${A[0]}" "$v" "$e"; rc=$?
+      for y in "${yv[@]}"; do
+        [[ ${T[y]} == n ]] || { desc "$y"; raise "Invalid limit: $R"; return 1; }
+        num_cmp "${V[y]}" 0
+        if ((R < 0)); then ev "${A[1]}" "$v" "$e" "$p" "$lim" || return 1; continue; fi
+        ((R == 0)) && continue
+        num_ceilint "${V[y]}"; local k=$R
+        sub xv xp "${A[1]}" "$v" "$e" "$p" "$k"; local rx=$?
+        for ((i=0; i<${#xv[@]} && i<k; i++)); do emit "${xv[i]}" "${xp[i]}"; done
+        ((rx && ${#xv[@]} < k)) && return 1
+      done
+      return $rc;;
+    range/2|range/3)
+      vals xv "${A[0]}" "$v" "$e"; rc=$?
+      vals yv "${A[1]}" "$v" "$e" || return 1
+      if [[ $key == range/3 ]]; then vals zv "${A[2]}" "$v" "$e" || return 1; else mk_num 1; zv=($R); fi
+      local b0=${#S[@]}
+      for x in "${xv[@]}"; do for y in "${yv[@]}"; do for z in "${zv[@]}"; do
+        if [[ ${T[x]} != n || ${T[y]} != n || ${T[z]} != n ]]; then raise "Range bounds must be numeric"; return 1; fi
+        local cur=${V[x]} to=${V[y]} by=${V[z]} dir
+        num_cmp "$by" 0; dir=$R; ((dir == 0)) && continue
+        if isint17 "$cur" && isint17 "$to" && isint17 "$by"; then
+          local c=$cur
+          while (( dir > 0 ? c < to : c > to )); do
+            mk_num $c; S+=("$R"); SP+=("$q"); c=$((c + by))
+            ((lim > 0 && ${#S[@]} - b0 >= lim)) && return 0
+          done
+        else
+          while num_cmp "$cur" "$to"; ((R == -dir)); do
+            mk_num "$cur"; emit "$R" "$q"; num_add "$cur" "$by"; cur=$R
+            ((lim > 0 && ${#S[@]} - b0 >= lim)) && return 0
+          done
+        fi
+      done; done; done
+      return $rc;;
+    setpath/2)
+      vals yv "${A[1]}" "$v" "$e"; rc=$?
+      if ((${#yv[@]})); then vals xv "${A[0]}" "$v" "$e"; local rx=$?; fi
+      for y in "${yv[@]}"; do
+        for x in "${xv[@]}"; do setpath_val "$v" "$x" 0 "$y" || return 1; emit "$R" "$q"; done
+        ((rx)) && return 1
+      done
+      return $rc;;
+    _match_impl/3)
+      vals zv "${A[2]}" "$v" "$e"; rc=$?
+      vals yv "${A[1]}" "$v" "$e" || return 1
+      vals xv "${A[0]}" "$v" "$e" || return 1
+      for z in "${zv[@]}"; do for y in "${yv[@]}"; do for x in "${xv[@]}"; do
+        re_match "$v" "$x" "$y" "$z" || return 1; emit "$R" "$q"
+      done; done; done
+      return $rc;;
+    halt/0) flush_out; exit 0;;
+    halt_error/1)
+      vals xv "${A[0]}" "$v" "$e"; rc=$?
+      for x in "${xv[@]}"; do
+        [[ ${T[x]} == n ]] || { raise "halt_error/1: number required"; return 1; }
+        num_toint "${V[x]}"; local code=$R
+        flush_out
+        if [[ ${T[v]} == s ]]; then printf '%s' "${V[v]}" >&2; else tojson "$v"; printf '%s\n' "$R" >&2; fi
+        exit "$code"
+      done
+      return $rc;;
+    input/0) next_input || { raise "No more inputs"; return 1; }; emit "$R" "$q";;
+    debug/0) tojson "$v"; printf '["DEBUG:",%s]\n' "$R" >&2; emit "$v" "$p";;
+    stderr/0) tojson "$v"; printf '%s' "$R" >&2; emit "$v" "$p";;
+    *)
+      local ar=${key##*/}
+      if ((ar == 0)); then
+        nat0 "${key%/*}" "$v"; rc=$?
+        ((rc == 2)) && fatal "$key is not defined"
+        ((rc)) && return 1
+        emit "$R" "$q"; return 0
+      elif ((ar == 1)); then
+        case ${key%/*} in
+          has|contains|split|ltrimstr|rtrimstr|startswith|endswith|_strindices|format|delpaths|strftime|bsearch|_sort_by_impl|_group_by_impl|_min_by_impl|_max_by_impl) ;;
+          *) fatal "$key is not defined";;
+        esac
+        vals xv "${A[0]}" "$v" "$e"; rc=$?
+        for x in "${xv[@]}"; do nat1 "${key%/*}" "$v" "$x" || return 1; emit "$R" "$q"; done
+        return $rc
+      fi
+      fatal "$key is not defined";;
+  esac
+}
+
+nat0() {           # name input → R ; 1 error ; 2 unknown
+  local v=$1; v=$2; local t=${T[v]} i
+  case $1 in
+    length)
+      case $t in
+        N) mk_num 0;; F|B) desc "$v"; raise "$R has no length"; return 1;;
+        n) dparse "${V[v]}"; fmt_comp "" "$DD" "$DE"; mk_num "$R";;
+        s) cplen "${V[v]}"; mk_num "$R";;
+        a|o) mk_num "${L[v]}";;
+      esac;;
+    utf8bytelength) [[ $t == s ]] || { desc "$v"; raise "$R only strings have UTF-8 byte length"; return 1; }; mk_num "${#V[v]}";;
+    type) tname "$v"; mk_str "$R";;
+    keys|keys_unsorted)
+      local -a ks=()
+      if [[ $t == o ]]; then
+        if [[ $1 == keys ]]; then sorted_key_idx "$v"; local -a ix=($R); else local -a ix=(); for ((i=0; i<L[v]; i++)); do ix[i]=$i; done; fi
+        for i in "${ix[@]}"; do mk_str "${K[$v:$i]}"; ks+=("$R"); done
+      elif [[ $t == a ]]; then for ((i=0; i<L[v]; i++)); do mk_num $i; ks+=("$R"); done
+      else desc "$v"; raise "$R has no keys"; return 1; fi
+      mk_arr "${ks[@]}";;
+    tostring) tostr "$v"; [[ $t == s ]] && { R=$v; return 0; }; mk_str "$R";;
+    tojson) tojson "$v"; mk_str "$R";;
+    fromjson)
+      [[ $t == s ]] || { desc "$v"; raise "$R cannot be parsed as JSON"; return 1; }
+      local sJIN=$JIN sJINL=$JINL sJPOS=$JPOS sJW=$JW sJWL=$JWL sJI=$JI s=${V[v]}
+      parse_json_text "$s"; local rc=$? r=$R
+      JIN=$sJIN JINL=$sJINL JPOS=$sJPOS JW=$sJW JWL=$sJWL JI=$sJI
+      ((rc)) && { raise "$JERR (while parsing '$s')"; return 1; }
+      R=$r;;
+    tonumber)
+      if [[ $t == n ]]; then R=$v; return 0; fi
+      [[ $t == s ]] || { desc "$v"; raise "$R cannot be parsed as a number"; return 1; }
+      local s=${V[v]}; s=${s##+([$' \t\n\r'])}; s=${s%%+([$' \t\n\r'])}
+      [[ $s =~ ^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]] || { raise "Cannot parse '${V[v]}' as JSON"; return 1; }
+      numcanon "$s"; mk_num "$R";;
+    ascii_downcase|ascii_upcase)
+      [[ $t == s ]] || { raise "explode input must be a string"; return 1; }
+      if [[ $1 == ascii_downcase ]]; then mk_str "${V[v],,}"; else mk_str "${V[v]^^}"; fi;;
+    explode)
+      [[ $t == s ]] || { raise "explode input must be a string"; return 1; }
+      explode_str "${V[v]}"; local -a ids=(); local c
+      for c in "${CP[@]}"; do mk_num $c; ids+=("$R"); done; mk_arr "${ids[@]}";;
+    implode)
+      [[ $t == a ]] || { raise "implode input must be an array"; return 1; }
+      local s= c x
+      for ((i=0; i<L[v]; i++)); do
+        x=${C[$v:$i]}
+        [[ ${T[x]} == n ]] || { desc "$x"; raise "$R can't be imploded, unicode codepoint needs to be numeric"; return 1; }
+        num_toint "${V[x]}"; utf8 "$R"; s+=$R
+      done
+      mk_str "$s";;
+    sort|min|max)
+      if [[ $t != a ]]; then
+        if [[ $1 == sort ]]; then desc "$v"; raise "$R cannot be sorted, as it is not an array"; else binerr "cannot be iterated over" "$v" "$v"; fi
+        return 1
+      fi
+      arr_items "$v"; local -a it=("${AR[@]}")
+      case $1 in
+        sort) sort_idx it; local -a so=(); for i in "${IX[@]}"; do so+=("${it[i]}"); done; mk_arr "${so[@]}";;
+        min|max) if ((${#it[@]} == 0)); then R=0; return 0; fi
+          local best=${it[0]} x
+          for x in "${it[@]:1}"; do cmp_val "$x" "$best"; if [[ $1 == min ]]; then ((R < 0)) && best=$x; else ((R >= 0)) && best=$x; fi; done
+          R=$best;;
+      esac;;
+    floor|ceil|round|trunc|fabs|sqrt)
+      [[ $t == n ]] || { desc "$v"; raise "$R number required"; return 1; }
+      case $1 in
+        fabs) dparse "${V[v]}"; fmt_comp "" "$DD" "$DE";;
+        sqrt) dbl_parse "${V[v]}"; dbl_sqrt $FS $FM $FE; if ((FM == -2)); then R=0; return 0; fi; dbl_text $FS $FM $FE;;
+        trunc) dparse "${V[v]}"; if [[ $DS == - ]]; then num_round "${V[v]}" ceil; else num_round "${V[v]}" floor; fi;;
+        round) dparse "${V[v]}"; num_round "${V[v]}" round;;
+        *) num_round "${V[v]}" "$1";;
+      esac
+      mk_num "$R";;
+    input_filename) R=0;;
+    input_line_number) mk_num 0;;
+    env) build_env;;
+    builtins)
+      local -a bs=(); local k
+      for k in "${!PRE_SRC[@]}" $NATIVE_LIST; do [[ $k == _* ]] && continue; mk_str "$k"; bs+=("$R"); done
+      mk_arr "${bs[@]}";;
+    now) local t=${EPOCHREALTIME/,/.}; t=${t%%+(0)}; t=${t%.}; mk_num "$t";;
+    gmtime) to_broken "$v" || return 1; local -a ids=(); for x in "${BT[@]}"; do mk_num "$x"; ids+=("$R"); done; mk_arr "${ids[@]}";;
+    mktime) [[ $t == a ]] || { raise "mktime requires array of 6 numbers"; return 1; }
+            to_broken "$v"; broken_to_epoch; mk_num "$R";;
+    todateiso8601|todate) to_broken "$v" || return 1; broken_to_epoch; printf -v R '%(%Y-%m-%dT%H:%M:%SZ)T' "$R"; mk_str "$R";;
+    fromdateiso8601|fromdate)
+      [[ $t == s && ${V[v]} =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z$ ]] || {
+        desc "$v"; raise "date \"${V[v]}\" does not match format \"%Y-%m-%dT%H:%M:%SZ\""; return 1; }
+      local -a m=("${BASH_REMATCH[@]}")
+      BT=($((10#${m[1]})) $((10#${m[2]} - 1)) $((10#${m[3]})) $((10#${m[4]})) $((10#${m[5]})) $((10#${m[6]})))
+      broken_to_epoch; mk_num "$R";;
+    *) return 2;;
+  esac
+  return 0
+}
+
+nat1() {           # name input arg → R ; 1 error ; 2 unknown
+  local nm=$1 v=$2 x=$3 i
+  case $nm in
+    has)
+      if [[ ${T[v]} == N ]]; then R=1
+      elif [[ ${T[v]} == o && ${T[x]} == s ]]; then if [[ -n ${KI["$v:${V[x]}"]} ]]; then R=2; else R=1; fi
+      elif [[ ${T[v]} == a && ${T[x]} == n ]]; then num_cmp "${V[x]}" 0; local ge=$R; num_cmp "${V[x]}" "${L[v]}"; mk_bool $((ge >= 0 && R < 0))
+      else local a b; tname "$v"; a=$R; tname "$x"; raise "Cannot check whether $a has a $R key"; return 1; fi;;
+    contains)
+      if [[ ${T[v]} != "${T[x]}" ]]; then binerr "cannot have their containment checked" "$v" "$x"; return 1; fi
+      if contains_rec "$v" "$x"; then R=2; else R=1; fi;;
+    split)
+      [[ ${T[v]} == s && ${T[x]} == s ]] || { raise "split input and separator must be strings"; return 1; }
+      str_split "${V[v]}" "${V[x]}";;
+    ltrimstr) R=$v; [[ ${T[v]} == s && ${T[x]} == s && ${V[v]} == "${V[x]}"* ]] && mk_str "${V[v]#"${V[x]}"}";;
+    rtrimstr) R=$v; [[ ${T[v]} == s && ${T[x]} == s && ${V[v]} == *"${V[x]}" ]] && mk_str "${V[v]%"${V[x]}"}";;
+    startswith) [[ ${T[v]} == s && ${T[x]} == s ]] || { raise "startswith() requires string inputs"; return 1; }
+                if [[ ${V[v]} == "${V[x]}"* ]]; then R=2; else R=1; fi;;
+    endswith) [[ ${T[v]} == s && ${T[x]} == s ]] || { raise "endswith() requires string inputs"; return 1; }
+              if [[ ${V[v]} == *"${V[x]}" ]]; then R=2; else R=1; fi;;
+    _strindices)
+      [[ ${T[v]} == s && ${T[x]} == s ]] || { raise "_strindices requires string inputs"; return 1; }
+      local s=${V[v]} nd=${V[x]} off=0 pre rest; local -a res=()
+      if [[ -n $nd ]]; then
+        rest=$s
+        while [[ $rest == *"$nd"* ]]; do pre=${rest%%"$nd"*}; off=$((off + ${#pre})); mk_num $off; res+=("$R"); ((off++)); rest=${s:off}; done
+      fi
+      mk_arr "${res[@]}";;
+    format) [[ ${T[x]} == s ]] || { desc "$x"; raise "$R is not a valid format"; return 1; }; fmt_apply "${V[x]}" "$v" || return 1; mk_str "$R";;
+    delpaths) delpaths_val "$v" "$x" || return 1;;
+    strftime)
+      [[ ${T[x]} == s ]] || { raise "strftime/1 requires a string format"; return 1; }
+      to_broken "$v" || return 1; broken_to_epoch; printf -v R "%(${V[x]})T" "$R"; mk_str "$R";;
+    bsearch)
+      [[ ${T[v]} == a ]] || { desc "$v"; raise "$R cannot be searched from"; return 1; }
+      local lo=0 hi=$((L[v] - 1)) mid
+      while ((lo <= hi)); do
+        mid=$(( (lo + hi) / 2 )); cmp_val "${C[$v:$mid]}" "$x"
+        if ((R == 0)); then mk_num $mid; return 0; elif ((R < 0)); then lo=$((mid + 1)); else hi=$((mid - 1)); fi
+      done
+      mk_num $((-1 - lo));;
+    _sort_by_impl|_group_by_impl|_min_by_impl|_max_by_impl)
+      if [[ ${T[v]} != a || ${T[x]} != a ]]; then
+        if [[ $nm == _sort_by_impl || $nm == _group_by_impl ]]; then binerr "cannot be sorted, as they are not both arrays" "$v" "$x"
+        else binerr "cannot be iterated over" "$v" "$x"; fi
+        return 1
+      fi
+      local -a ix=(); for ((i=0; i<L[v]; i++)); do ix[i]=$i; done
+      SBK=$x
+      case $nm in
+        _sort_by_impl|_group_by_impl) arr_items "$x"; local -a kk=("${AR[@]}"); sort_idx kk; ix=("${IX[@]}");;
+      esac
+      case $nm in
+        _sort_by_impl) local -a it=(); for i in "${ix[@]}"; do it+=("${C[$v:$i]}"); done; mk_arr "${it[@]}";;
+        _group_by_impl)
+          local -a groups=() cur=(); local last=
+          for i in "${ix[@]}"; do
+            if [[ -n $last ]] && ! same_key "$last" "$i"; then mk_arr "${cur[@]}"; groups+=("$R"); cur=(); fi
+            cur+=("${C[$v:$i]}"); last=$i
+          done
+          ((${#cur[@]})) && { mk_arr "${cur[@]}"; groups+=("$R"); }
+          mk_arr "${groups[@]}";;
+        *) if ((L[v] == 0)); then R=0; return 0; fi
+           local best=0
+           for ((i=1; i<L[v]; i++)); do
+             cmp_val "${C[$x:$i]}" "${C[$x:$best]}"
+             if [[ $nm == _min_by_impl ]]; then ((R < 0)) && best=$i; else ((R >= 0)) && best=$i; fi
+           done
+           R=${C[$v:$best]};;
+      esac;;
+    *) return 2;;
+  esac
+  return 0
+}
+key_gt() { cmp_val "${C[$SBK:$1]}" "${C[$SBK:$2]}"; ((R > 0)); }
+# ---- regular expressions: Oniguruma syntax translated onto Bash's POSIX ERE ----
+re_translate() {   # jq regex → RX (ERE), RXG (group kinds: c=capture n:NAME=named x=non-capturing), RXA (has ^)
+  local r=$1 i=0 n=${#1} c o= inb=0
+  RXG=() RXA=0
+  while ((i < n)); do
+    c=${r:i:1}
+    if [[ $c == '\' ]]; then
+      local d=${r:i+1:1}; ((i += 2))
+      case $d in
+        d) if ((inb)); then o+='0-9'; else o+='[0-9]'; fi;;
+        D) o+='[^0-9]';;
+        h) o+='[0-9a-fA-F]';;
+        t) o+=$'\t';; n) o+=$'\n';; r) o+=$'\r';; f) o+=$'\f';; v) o+=$'\v';;
+        w|W|s|S|b|B) if ((inb)); then case $d in w) o+='[:alnum:]_';; s) o+='[:space:]';; *) o+="\\$d";; esac; else o+="\\$d"; fi;;
+        A) o+='^'; RXA=1;; z|Z) o+='$';;
+        *) if ((inb)); then o+=$d; else o+="\\$d"; fi;;
+      esac
+      continue
+    fi
+    if ((inb)); then o+=$c; [[ $c == ']' && ${r:i-1:1} != '[' && ${r:i-2:2} != '[^' ]] && inb=0; ((i++)); continue; fi
+    case $c in
+      '[') inb=1; o+=$c; ((i++)); [[ ${r:i:1} == '^' ]] && { o+='^'; ((i++)); }; [[ ${r:i:1} == ']' ]] && { o+=']'; ((i++)); };;
+      '(') if [[ ${r:i:3} == '(?<' && ${r:i+3:1} != [=!] ]]; then
+             local rest=${r:i+3}; local name=${rest%%>*}; RXG+=("n:$name"); o+='('; ((i += 4 + ${#name}))
+           elif [[ ${r:i:3} == '(?:' ]]; then RXG+=(x); o+='('; ((i += 3))
+           else RXG+=(c); o+='('; ((i++)); fi;;
+      '^') RXA=1; o+=$c; ((i++));;
+      *) o+=$c; ((i++));;
+    esac
+  done
+  RX=$o
+}
+re_match() {       # input regex flags testmode → R (bool, or array of match objects)
+  local in=$1 rx=$2 fl=$3 tm=$4
+  [[ ${T[in]} == s ]] || { desc "$in"; raise "$R cannot be matched, as it is not a string"; return 1; }
+  [[ ${T[rx]} == s ]] || { desc "$rx"; raise "$R (at offset 0) is not a string"; return 1; }
+  local flags=
+  if [[ ${T[fl]} == s ]]; then flags=${V[fl]}; elif [[ ${T[fl]} != N ]]; then desc "$fl"; raise "$R is not a string"; return 1; fi
+  [[ $flags == *[!gimnpsxl]* ]] && { raise "$flags is not a valid modifier string"; return 1; }
+  local re=${V[rx]} s=${V[in]} glob=0 noempty=0
+  [[ $flags == *g* ]] && glob=1
+  [[ $flags == *[np]* ]] && noempty=1
+  if [[ $flags == *x* ]]; then re=${re//[$' \t\n']/}; fi
+  re_translate "$re"; re=$RX
+  local are="^($re)" ngr=${#RXG[@]}
+  [[ $flags == *i* ]] && shopt -s nocasematch
+  local pos=0 n=${#s} o m found; local -a res=()
+  while ((pos <= n)); do
+    found=0
+    if [[ ${s:pos} =~ $re ]]; then
+      m=${BASH_REMATCH[0]}
+      if ((RXA)); then
+        [[ ${s:pos} =~ $are ]] && ((pos == 0)) && { found=1; o=0; }
+      else
+        o=$pos
+        while ((o <= n)); do
+          if [[ -n $m ]]; then local rest=${s:o}; [[ $rest == *"$m"* ]] || break; local pre=${rest%%"$m"*}; o=$((o + ${#pre})); fi
+          if [[ ${s:o} =~ $are ]]; then found=1; break; fi
+          ((o++))
+        done
+      fi
+    fi
+    ((found)) || break
+    m=${BASH_REMATCH[1]}
+    if ((noempty)) && [[ -z $m ]]; then ((pos = o + 1)); continue; fi
+    if [[ $tm == 2 ]]; then shopt -u nocasematch; R=2; return 0; fi
+    local -a grp=("${BASH_REMATCH[@]:2}")
+    local co cl; cplen "${s:0:o}"; co=$R; cplen "$m"; cl=$R
+    obj_new; local mo=$R; mk_num $co; obj_put $mo offset $R; mk_num $cl; obj_put $mo length $R; mk_str "$m"; obj_put $mo string $R
+    local -a caps=(); local g gi=0 gs nm cur=0
+    for ((g=0; g<ngr; g++)); do
+      gs=${grp[g]}
+      [[ ${RXG[g]} == x ]] && continue
+      nm=0; [[ ${RXG[g]} == n:* ]] && { mk_str "${RXG[g]#n:}"; nm=$R; }
+      obj_new; local cobj=$R
+      if [[ -z $gs ]]; then mk_num -1; obj_put $cobj offset $R; obj_put $cobj string 0; mk_num 0; obj_put $cobj length $R
+      else
+        local tail=${m:cur} inner
+        if [[ $tail == *"$gs"* ]]; then inner=${tail%%"$gs"*}; inner=${m:0:cur}$inner; else inner=${m%%"$gs"*}; fi
+        cur=$(( ${#inner} + ${#gs} ))
+        cplen "${s:0:o}$inner"; mk_num $R; obj_put $cobj offset $R
+        cplen "$gs"; mk_num $R; obj_put $cobj length $R; mk_str "$gs"; obj_put $cobj string $R
+      fi
+      obj_put $cobj name $nm; caps+=("$cobj")
+    done
+    mk_arr "${caps[@]}"; obj_put $mo captures $R
+    res+=("$mo")
+    ((glob)) || break
+    if [[ -z $m ]]; then
+      ((o >= n)) && break
+      local ch=${s:o:1}; ((pos = o + 1))
+      while [[ ${s:pos:1} == $P_CONT ]]; do ((pos++)); done
+    else pos=$((o + ${#m})); fi
+  done
+  shopt -u nocasematch
+  if [[ $tm == 2 ]]; then R=1; return 0; fi
+  mk_arr "${res[@]}"
+}
+NATIVE_LIST="empty/0 error/0 error/1 not/0 path/1 getpath/1 setpath/2 delpaths/1 first/1 limit/2 range/2 range/3
+ length/0 utf8bytelength/0 type/0 keys/0 keys_unsorted/0 tostring/0 tojson/0 fromjson/0 tonumber/0 ascii_downcase/0
+ ascii_upcase/0 explode/0 implode/0 sort/0 min/0 max/0 floor/0 ceil/0 round/0 trunc/0 fabs/0 sqrt/0
+ has/1 contains/1 split/1 ltrimstr/1 rtrimstr/1 startswith/1 endswith/1 format/1 strftime/1 bsearch/1 _match_impl/3
+ input/0 debug/0 stderr/0 input_filename/0 input_line_number/0 env/0 halt/0 halt_error/1 builtins/0 now/0
+ gmtime/0 mktime/0 todate/0 todateiso8601/0 fromdate/0 fromdateiso8601/0"
+
+# ---- the rest of the standard library, written in jq (as jq itself does) ----
+PRELUDE='
+def select(f): if f then . else empty end;
+def recurse(f): def r: ., (f | r); r;
+def recurse(f; cond): def r: ., (f | select(cond) | r); r;
+def recurse: recurse(.[]?);
+def map(f): [.[] | f];
+def map_values(f): .[] |= f;
+def to_entries: [keys_unsorted[] as $k | {key: $k, value: .[$k]}];
+def from_entries: reduce .[] as $x ({}; . + { ($x | if .key == null then .k // .name // .Name // .K // .Key else .key end): ($x | if has("value") then .value else .v end) });
+def with_entries(f): to_entries | map(f) | from_entries;
+def add: reduce .[] as $x (null; . + $x);
+def del(f): delpaths([path(f)]);
+def abs: if . < 0 then - . else . end;
+def isempty(g): first((g|false), true);
+def any(generator; condition): isempty(first(generator|condition or empty)) | not;
+def all(generator; condition): isempty(first(generator|condition and empty));
+def any(condition): any(.[]; condition);
+def all(condition): all(.[]; condition);
+def any: any(.);
+def all: all(.);
+def values: select(. != null);
+def nulls: select(. == null);
+def booleans: select(type == "boolean");
+def numbers: select(type == "number");
+def strings: select(type == "string");
+def arrays: select(type == "array");
+def objects: select(type == "object");
+def iterables: select(type|. == "array" or . == "object");
+def scalars: select(type|. != "array" and . != "object");
+def finites: numbers;
+def normals: select(type == "number" and . != 0);
+def isinfinite: false;
+def isnan: false;
+def isnormal: . != 0;
+def isfinite: type == "number";
+def join($x): reduce .[] as $i (null; (if .==null then "" else .+$x end) + ($i | if .==null then "" elif type == "boolean" or type == "number" then tojson else . end)) // "";
+def _flatten($x): reduce .[] as $i ([]; if $i | type == "array" and $x != 0 then . + ($i | _flatten($x - 1)) else . + [$i] end);
+def flatten($x): if $x < 0 then error("flatten depth must not be negative") else _flatten($x) end;
+def flatten: _flatten(-1);
+def range($x): range(0; $x);
+def sort_by(f): _sort_by_impl(map([f]));
+def group_by(f): _group_by_impl(map([f]));
+def unique_by(f): [group_by(f)[] | .[0]];
+def unique: group_by(.) | map(.[0]);
+def max_by(f): _max_by_impl(map([f]));
+def min_by(f): _min_by_impl(map([f]));
+def reverse: [.[length - 1 - range(0;length)]];
+def indices($i): if type == "array" and ($i|type) == "array" then .[$i] elif type == "array" then .[[$i]] elif type == "string" and ($i|type) == "string" then _strindices($i) else .[$i] end;
+def index($i): indices($i) | .[0];
+def rindex($i): indices($i) | .[-1:][0];
+def paths: path(..) | select(length > 0);
+def paths(node_filter): . as $dot | paths | select(. as $p | $dot | getpath($p) | node_filter);
+def in(xs): . as $x | xs | has($x);
+def inside(xs): . as $x | xs | contains($x);
+def repeat(f): def _repeat: ., (f | _repeat); _repeat;
+def while(cond; update): def _while: if cond then ., (update | _while) else empty end; _while;
+def until(cond; update): def _until: if cond then . else (update | _until) end; _until;
+def first: .[0];
+def last: .[-1];
+def nth($n): .[$n];
+def last(f): reduce f as $x (null; $x);
+def nth($n; f): if $n < 0 then error("Out of bounds negative array index") else last(limit($n + 1; f)) end;
+def combinations: if length == 0 then [] else .[0][] as $x | (.[1:] | combinations) as $w | [$x] + $w end;
+def combinations(n): . as $dot | [range(n)] | map($dot) | combinations;
+def walk(f): def w: if type == "object" then map_values(w) elif type == "array" then map(w) else . end | f; w;
+def transpose: [range(0; map(length) | max // 0) as $i | [.[][$i]]];
+def tostream: path(def r: (.[]?|r), .; r) as $p | getpath($p) | reduce path(.[]?) as $q ([$p, .]; [$p+$q]);
+def fromstream(f): { x: null, e: false } as $init | foreach f as $i ($init; if .e then $init else . end | if $i | length == 2 then setpath(["e"]; $i[0] | length == 0) | setpath(["x"] + $i[0]; $i[1]) else setpath(["e"]; $i[0] | length == 1) end; if .e then .x else empty end);
+def truncate_stream(stream): . as $n | null | stream | . as $input | if (.[0]|length) > $n then setpath([0];.[0][$n:]) else empty end;
+def pick(pathexps): . as $top | reduce path(pathexps) as $p (null; setpath($p; $top | getpath($p)));
+def inputs: def r: (try input catch (if . == "No more inputs" then empty else error end)) as $x | $x, r; r;
+def debug(msg): (msg | debug | empty), .;
+def halt_error: halt_error(5);
+def todate: todateiso8601;
+def dateadd(u; n): . + n;
+def datesub(u; n): . - n;
+def INDEX(stream; idx_expr): reduce stream as $row ({}; .[$row|idx_expr|tostring] |= $row);
+def INDEX(idx_expr): INDEX(.[]; idx_expr);
+def IN(s): any(s == .; .);
+def IN(src; s): any(src == s; .);
+def JOIN($idx; idx_expr): [.[] | [., $idx[idx_expr]]];
+def JOIN($idx; stream; idx_expr): stream | [., $idx[idx_expr]];
+def JOIN($idx; stream; idx_expr; join_expr): stream | [., $idx[idx_expr]] | join_expr;
+def ascii: [.] | implode;
+def match(re; mode): _match_impl(re; mode; false) | .[];
+def match($val): ($val|type) as $vt | if $vt == "string" then match($val; null) elif $vt == "array" and ($val | length) > 1 then match($val[0]; $val[1]) elif $vt == "array" and ($val | length) > 0 then match($val[0]; null) else error( $vt + " not a string or array") end;
+def test(re; mode): _match_impl(re; mode; true);
+def test($val): ($val|type) as $vt | if $vt == "string" then test($val; null) elif $vt == "array" and ($val | length) > 1 then test($val[0]; $val[1]) elif $vt == "array" and ($val | length) > 0 then test($val[0]; null) else error( $vt + " not a string or array") end;
+def capture(re; mods): match(re; mods) | reduce ( .captures | .[] | select(.name != null) | { (.name): .string } ) as $pair ({}; . + $pair);
+def capture($val): ($val|type) as $vt | if $vt == "string" then capture($val; null) elif $vt == "array" and ($val | length) > 1 then capture($val[0]; $val[1]) elif $vt == "array" and ($val | length) > 0 then capture($val[0]; null) else error( $vt + " not a string or array") end;
+def scan($re; $flags): match($re; "g" + $flags) | if (.captures|length > 0) then [ .captures | .[] | .string ] else .string end;
+def scan($re): scan($re; null);
+def _nwise($n): def n: if length <= $n then . else .[0:$n] , (.[$n:] | n) end; n;
+def _nwise(a; $n): a | _nwise($n);
+def split($re; flags): . as $s | [match($re; "g" + flags) | (.offset, .offset+.length)] as $ms | [0] + $ms + [$s|length] | [_nwise(2) | $s[.[0]:.[1]]];
+def splits($re; flags): split($re; flags) | .[];
+def splits($re): splits($re; null);
+def sub($re; str; $flags): . as $in | [match($re; $flags)] as $ms | if ($ms | length) == 0 then $in else (reduce $ms[] as $m ({res: "", prev: 0}; .res += $in[.prev:$m.offset] + ($m | reduce (.captures[] | select(.name != null) | {(.name): .string}) as $p ({}; . + $p) | str) | .prev = $m.offset + $m.length) | .res + $in[.prev:]) end;
+def sub($re; str): sub($re; str; "");
+def gsub($re; str; $flags): sub($re; str; $flags + "g");
+def gsub($re; str): sub($re; str; "g");
+def getpath_or_null(p): getpath(p);
+.'
+
+declare -A PRE_SRC=()
+RE_DEFHEAD='^def ([a-zA-Z_][a-zA-Z0-9_]*)(\(([^)]*)\))?:'
+load_prelude() {   # index the prelude; each def is parsed the first time it is called
+  local line IFS=$'\n' ar ps
+  for line in $PRELUDE; do
+    [[ $line =~ $RE_DEFHEAD ]] || continue
+    ps=${BASH_REMATCH[3]}
+    if [[ -z ${BASH_REMATCH[2]} ]]; then ar=0; else ps=${ps//[!;]/}; ar=$(( ${#ps} + 1 )); fi
+    PRE_SRC["${BASH_REMATCH[1]}/$ar"]=$line
+  done
+  PRELUDE_TOP=0 PRELUDE_LOADED=1
+}
+lazy_def() {       # key → R frame (parses the builtin definition on first use)
+  local src=${PRE_SRC[$1]}
+  [[ -n $src ]] || return 1
+  local sPS=$PS sPP=$PP sLPP=$LPP sTK=$TK sTX=$TX sTE=$TE sPN=$PNAME
+  PS="$src ." PP=0 LPP=-1 PNAME="<builtin>"; lex; p_def; local d=$R
+  PS=$sPS PP=$sPP LPP=$sLPP TK=$sTK TX=$sTX TE=$sTE PNAME=$sPN
+  mkenv d "$1" 0 "$d" "" ""; EE[R]=$R; PRE[$1]=$R
+}
+# ════════════════════════════════════════════════════════════════════
+# 8. COMMAND LINE
+# ════════════════════════════════════════════════════════════════════
+OUTBUF= RAW=0 JOIN=0 ASCII=0 EXITST=0 SEEN=0 LASTV=
+flush_out() { [[ -n $OUTBUF ]] && printf '%s' "$OUTBUF"; OUTBUF=; }
+to_ascii() {   # escape non-ASCII as \uXXXX (surrogate pairs above the BMP)
+  local s=$1 o= c h
+  explode_str "$s"
+  for c in "${CP[@]}"; do
+    if ((c < 128)); then printf -v h "\\x%02x" $c; printf -v h "$h"; o+=$h
+    elif ((c < 0x10000)); then printf -v h '\\u%04x' $c; o+=$h
+    else c=$((c - 0x10000)); printf -v h '\\u%04x\\u%04x' $((0xD800 + (c >> 10))) $((0xDC00 + (c & 1023))); o+=$h; fi
+  done
+  R=$o
+}
+output() {
+  local x=$1
+  SEEN=1 LASTV=$x
+  if ((RAW)) && [[ ${T[x]} == s ]]; then R=${V[x]}; [[ $R == *$'\xc0\x80'* ]] && R=${R//$'\xc0\x80'/}
+  else OB=; dump "$x" 0; R=$OB; fi
+  ((ASCII)) && [[ $R == $P_HIGH ]] && to_ascii "$R"
+  if ((JOIN)); then OUTBUF+=$R; else OUTBUF+=$R$'\n'; fi
+  ((${#OUTBUF} > 65536)) && flush_out
+}
+report_error() {
+  flush_out
+  local pos=$((JPOS + JI)) pre ln; pre=${JIN:0:pos}; ln=${pre//[!$'\n']/}; ln=${#ln}
+  [[ ${JIN:pos:64} == *([ $'\t\r'])$'\n'* ]] && ((ln++))
+  if [[ ${T[$ERR]} == s ]]; then printf 'sift: error (at <stdin>:%d): %s\n' "$ln" "${V[$ERR]}" >&2
+  else tojson "$ERR"; printf 'sift: error (at <stdin>:%d) (not a string): %s\n' "$ln" "$R" >&2; fi
+  EXITST=5
+}
+input_error() {
+  flush_out
+  local pos=$((JPOS + JI)) pre ln; pre=${JIN:0:pos}; ln=${pre//[!$'\n']/}; ln=$(( ${#ln} + 1 ))
+  printf 'sift: parse error: %s at line %d\n' "$1" "$ln" >&2
+  flush_out; exit 5
+}
+run_on() {     # input value
+  S=() SP=()
+  ev "$ROOT" "$1" "$ENV0" - 0; local rc=$?
+  local x; for x in "${S[@]}"; do output "$x"; done
+  S=() SP=()
+  if ((rc)); then
+    if [[ $ERRK == b ]]; then mk_str "break"; ERR=$R; fi
+    report_error
+  fi
+}
+usage() {
+  cat <<'USAGE'
+Usage: sift [OPTIONS] FILTER [FILES...]
+
+sift is a jq-compatible JSON processor written in pure Bash.
+
+  -n, --null-input        use null as the single input value
+  -r, --raw-output        print strings without quotes
+  -j, --join-output       like -r, without trailing newlines
+  -a, --ascii-output      escape non-ASCII characters
+  -c, --compact-output    one line per value
+  -s, --slurp             read all inputs into one array
+  -R, --raw-input         each input line is a string (with -s: whole input)
+  -S, --sort-keys         sort object keys on output
+  -e, --exit-status       exit 1 if the last output is false/null, 4 if none
+      --tab               indent with tabs
+      --indent N          indent with N spaces (0 = compact)
+      --arg NAME VALUE    bind $NAME to a string
+      --argjson NAME JSON bind $NAME to a JSON value
+      --args / --jsonargs remaining arguments are positional ($ARGS)
+  -f, --from-file FILE    read the filter from FILE
+  -h, --help              show this help
+      --version           print the version
+USAGE
+}
+main() {
+  local filter= have_filter=0 nullin=0 slurp=0 rawin=0 exitst=0 ffile= posmode=
+  local -a files=() named_k=() named_v=() pos=()
+  DIND='  '
+  while (($#)); do
+    local a=$1; shift
+    if [[ $posmode == files ]]; then
+      if ((have_filter == 0)) && [[ -z $ffile ]]; then filter=$a; have_filter=1; else files+=("$a"); fi
+      continue
+    fi
+    if [[ -n $posmode ]]; then
+      if [[ $posmode == args ]]; then mk_str "$a"; pos+=("$R")
+      else parse_json_text "$a" || { printf 'sift: invalid JSON text passed to --jsonargs\n' >&2; exit 2; }; pos+=("$R"); fi
+      continue
+    fi
+    case $a in
+      -n|--null-input) nullin=1;;
+      -r|--raw-output) RAW=1;;
+      -j|--join-output) RAW=1 JOIN=1;;
+      -a|--ascii-output) ASCII=1;;
+      -c|--compact-output) DIND=;;
+      -s|--slurp) slurp=1;;
+      -R|--raw-input) rawin=1;;
+      -S|--sort-keys) DSORT=1;;
+      -e|--exit-status) exitst=1;;
+      --tab) DIND=$'\t';;
+      --indent) local k=$1; shift; if ((k == 0)); then DIND=; else printf -v DIND '%*s' "$k" ''; fi;;
+      --arg) mk_str "$2"; named_k+=("$1"); named_v+=("$R"); shift 2;;
+      --argjson) parse_json_text "$2" || { printf 'sift: invalid JSON text passed to --argjson\n' >&2; exit 2; }
+                 named_k+=("$1"); named_v+=("$R"); shift 2;;
+      --args) posmode=args;;
+      --jsonargs) posmode=json;;
+      -f|--from-file) ffile=$1; shift;;
+      -h|--help) usage; exit 0;;
+      --version) echo "sift-$SIFT_VERSION"; exit 0;;
+      --) posmode=${posmode:-files};;
+      -[0-9]*|-.*) if ((have_filter == 0)) && [[ -z $ffile ]]; then filter=$a; have_filter=1; else files+=("$a"); fi;;
+      -[a-zA-Z][a-zA-Z]*)  # bundled short options
+        local i rest=() ; for ((i=1; i<${#a}; i++)); do rest+=("-${a:i:1}"); done; set -- "${rest[@]}" "$@";;
+      -*) printf 'sift: unknown option: %s\n' "$a" >&2; usage >&2; exit 2;;
+      *) if ((have_filter == 0)) && [[ -z $ffile ]]; then filter=$a; have_filter=1; else files+=("$a"); fi;;
+    esac
+  done
+  if [[ -n $ffile ]]; then IFS= read -r -d '' filter < "$ffile"; have_filter=1; fi
+  ((have_filter)) || { usage >&2; exit 2; }
+
+  ((PRELUDE_LOADED)) || load_prelude
+  # named arguments and $ARGS
+  local i; ENV0=$PRELUDE_TOP
+  obj_new; local nobj=$R
+  for ((i=0; i<${#named_k[@]}; i++)); do
+    mkenv v "\$${named_k[i]}" "$ENV0" "" "" "${named_v[i]}"; ENV0=$R
+    obj_put $nobj "${named_k[i]}" "${named_v[i]}"
+  done
+  mk_arr "${pos[@]}"; local parr=$R; obj_new; obj_put $R positional $parr; obj_put $R named $nobj; GV[ARGS]=$R
+  mk_str "<top-level>"; GV[__prog_name]=$R
+
+  PS=$filter PP=0 LPP=-1 PNAME="<top-level>"; NN0=$NN
+  p_program; ROOT=$R
+
+  # read input
+  local txt= chunk f
+  if ((${#files[@]})); then
+    for f in "${files[@]}"; do
+      [[ -r $f ]] || { printf 'sift: error: Could not open %s\n' "$f" >&2; EXITST=2; continue; }
+      chunk=; IFS= read -r -d '' chunk < "$f"; txt+=$chunk$'\n'
+    done
+  elif ((nullin)); then LAZYIN=1
+  else IFS= read -r -d '' txt; fi
+
+  if ((rawin)); then
+    if ((slurp)); then mk_str "$txt"; local whole=$R; jload ""
+      if ((nullin)); then run_on 0; else run_on "$whole"; fi
+    else
+      local -a lines=(); local line
+      while IFS= read -r line || [[ -n $line ]]; do lines+=("$line"); done <<< "${txt%$'\n'}"
+      [[ -z $txt ]] && lines=()
+      jload ""
+      if ((nullin)); then run_on 0
+      else for line in "${lines[@]}"; do mk_str "$line"; run_on "$R"; done; fi
+    fi
+  else
+    ((LAZYIN)) || jload "$txt"
+    if ((nullin)); then run_on 0
+    elif ((slurp)); then
+      local -a all=()
+      while ! jeof; do jvalue || input_error "$JERR"; all+=("$R"); done
+      mk_arr "${all[@]}"; local arr=$R; jload ""; run_on "$arr"
+    else
+      while ! jeof; do
+        jvalue || input_error "$JERR"
+        run_on "$R"
+      done
+    fi
+  fi
+  flush_out
+  if ((exitst)); then
+    ((EXITST)) && exit $EXITST
+    ((SEEN)) || exit 4
+    ((LASTV <= 1)) && exit 1
+    exit 0
+  fi
+  exit $EXITST
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
