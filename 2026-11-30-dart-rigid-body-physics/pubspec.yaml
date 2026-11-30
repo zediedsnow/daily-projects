@@ -1,0 +1,7 @@
+name: tumble
+description: A 2D rigid-body physics engine written from scratch in Dart.
+version: 1.0.0
+publish_to: none
+
+environment:
+  sdk: ^3.5.0

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tumble — 2D rigid-body physics in Dart</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #fdf6e3; font: 14px/1.4 system-ui, sans-serif; color: #1d1d1d; overflow: hidden; }
+  header { height: 56px; display: flex; align-items: center; gap: 14px; padding: 0 16px; box-sizing: border-box;
+           background: #29335c; color: #fdf6e3; }
+  header b { font-size: 18px; letter-spacing: .5px; }
+  select, button { font: inherit; padding: 4px 10px; border-radius: 6px; border: 0; }
+  label { display: flex; gap: 6px; align-items: center; }
+  #stats { margin-left: auto; opacity: .85; font-variant-numeric: tabular-nums; }
+  canvas { display: block; cursor: crosshair; }
+</style>
+</head>
+<body>
+<header>
+  <b>tumble</b>
+  <select id="scene"></select>
+  <button id="reset">reset</button>
+  <button id="pause">pause</button>
+  <label><input type="checkbox" id="contacts"> contacts</label>
+  <span id="stats"></span>
+</header>
+<canvas id="view"></canvas>
+<script src="main.dart.js"></script>
+</body>
+</html>

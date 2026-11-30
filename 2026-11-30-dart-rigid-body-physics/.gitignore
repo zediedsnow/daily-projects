@@ -1,0 +1,7 @@
+.dart_tool/
+.packages
+build/
+*.exe
+*.js.deps
+*.js.map
+# web/main.dart.js is committed on purpose so the demo opens without the SDK
