@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+*.o
+__pycache__/
+out.png
+specimen.png
