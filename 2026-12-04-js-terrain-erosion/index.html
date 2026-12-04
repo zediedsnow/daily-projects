@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orogeny</title>
+<style>
+  :root { --bg:#0e1116; --panel:#161b22; --ink:#e6edf3; --dim:#8b949e; --acc:#e3b341; --line:#30363d; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display:flex; align-items:baseline; gap:14px; padding:14px 20px 6px; flex-wrap:wrap; }
+  h1 { margin:0; font-size:22px; letter-spacing:.02em; }
+  header span { color:var(--dim); }
+  main { display:grid; grid-template-columns: minmax(0,1fr) 300px; gap:16px; padding:8px 20px 20px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .view { align-self:start; position:relative; background:#000; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  canvas#c { display:block; width:100%; height:auto; cursor:grab; image-rendering:auto; }
+  canvas#c:active { cursor:grabbing; }
+  #mini { position:absolute; right:10px; top:10px; width:150px; height:150px; border:1px solid rgba(255,255,255,.25); border-radius:6px; }
+  #stagebar { position:absolute; left:12px; top:10px; width:min(520px, 60%); display:flex; gap:6px; font-size:12px; }
+  #stagebar div { flex:1; background:rgba(0,0,0,.45); border-radius:5px; padding:4px 8px; color:#bbb; position:relative; overflow:hidden; }
+  #stagebar div i { position:absolute; left:0; top:0; bottom:0; background:rgba(227,179,65,.35); width:0; }
+  #stagebar div b { position:relative; font-weight:500; }
+  aside { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; display:flex; flex-direction:column; gap:12px; }
+  aside h2 { font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); margin:4px 0 0; }
+  label { display:flex; justify-content:space-between; align-items:center; gap:8px; color:var(--dim); }
+  input[type=range] { width:140px; accent-color:var(--acc); }
+  input[type=number] { width:90px; background:#0d1117; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:4px 6px; }
+  button { background:#21262d; color:var(--ink); border:1px solid var(--line); border-radius:7px; padding:7px 10px; cursor:pointer; font:inherit; }
+  button.primary { background:var(--acc); color:#111; border-color:var(--acc); font-weight:600; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  .seg button.on { border-color:var(--acc); color:var(--acc); }
+  table { width:100%; border-collapse:collapse; font-variant-numeric: tabular-nums; }
+  td { padding:3px 0; border-bottom:1px solid #21262d; }
+  td:last-child { text-align:right; color:var(--acc); }
+  .note { color:var(--dim); font-size:12px; }
+</style>
+</head>
+<body>
+<header><h1>Orogeny</h1><span>uplift · rivers · rain · rockfall — a landscape grown, not drawn</span></header>
+<main>
+  <div class="view">
+    <canvas id="c" width="1280" height="720"></canvas>
+    <canvas id="mini" width="256" height="256"></canvas>
+    <div id="stagebar">
+      <div data-s="noise"><i></i><b>1 · noise</b></div>
+      <div data-s="tectonics"><i></i><b>2 · uplift + rivers</b></div>
+      <div data-s="rain"><i></i><b>3 · rain</b></div>
+      <div data-s="done"><i></i><b>4 · weathering</b></div>
+    </div>
+  </div>
+  <aside>
+    <div class="row"><label style="flex:1">Seed <input id="seed" type="number" value="1234"></label></div>
+    <div class="row"><button class="primary" id="go">Grow landscape</button><button id="rand">Random seed</button></div>
+    <h2>Simulation</h2>
+    <label>Tectonic steps <input id="sp" type="range" min="40" max="400" value="220"></label>
+    <label>Rain (droplets × cells) <input id="rain" type="range" min="0" max="6" step="0.5" value="2.5"></label>
+    <label>Uplift contrast <input id="uc" type="range" min="0" max="1" step="0.05" value="0.85"></label>
+    <h2>View</h2>
+    <div class="row seg" id="mode"><button data-m="terrain" class="on">Terrain</button><button data-m="flow">Rivers</button><button data-m="height">Height</button></div>
+    <label>Sun azimuth <input id="sun" type="range" min="0" max="360" value="300"></label>
+    <label>Sun elevation <input id="elev" type="range" min="5" max="70" value="22"></label>
+    <label>Vertical exaggeration <input id="vex" type="range" min="20" max="140" value="42"></label>
+    <div class="note">Drag the view to orbit, scroll to zoom.</div>
+    <h2>Drainage network</h2>
+    <table id="stats"><tr><td colspan="2" class="note">grow a landscape to measure it</td></tr></table>
+    <div class="note">Real river basins: Hack exponent ≈ 0.5–0.6, concavity θ ≈ 0.35–0.6.</div>
+  </aside>
+</main>
+<script src="terrain.js"></script>
+<script>
+'use strict';
+const N = 256, cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height, img = ctx.createImageData(W, H), px = new Uint32Array(img.data.buffer);
+const mini = document.getElementById('mini').getContext('2d'), miniImg = mini.createImageData(N, N);
+const $ = id => document.getElementById(id);
+let h = null, flow = null, color = null, cam = { yaw: -0.75, dist: 1.22, pitch: 0.42 }, mode = 'terrain';
+let job = 0, final = false;
+
+// ------------------------------------------------------------------ shading
+function sunDir() {
+  const az = +$('sun').value * Math.PI / 180, el = +$('elev').value * Math.PI / 180;
+  return [Math.cos(az) * Math.cos(el), Math.sin(az) * Math.cos(el), Math.sin(el)];
+}
+const mix = (a, b, t) => a + (b - a) * t;
+const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
+function lerp3(a, b, t) { return [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)]; }
+
+/** Precompute a lit colour per heightmap cell (shadows + AO + materials + rivers). */
+function shade() {
+  const vex = +$('vex').value, s = sunDir(), col = new Uint8ClampedArray(N * N * 3);
+  const Z = i => h[i] * vex;
+  // Sun shadows: march from each cell toward the sun over the heightfield.
+  const shadow = new Float32Array(N * N);
+  const hx = s[0], hy = s[1], hl = Math.hypot(hx, hy), rise = s[2] / hl;
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const z0 = Z(y * N + x); let lit = 1;
+    for (let t = 1.5; t < 160; t += 1 + t * 0.04) {
+      const sx = Math.round(x + hx / hl * t), sy = Math.round(y + hy / hl * t);
+      if (sx < 0 || sy < 0 || sx >= N || sy >= N) break;
+      const d = Z(sy * N + sx) - (z0 + rise * t);
+      if (d > 0) { lit = Math.max(0, lit - d * 0.9); if (lit === 0) break; }
+    }
+    shadow[y * N + x] = lit;
+  }
+  let maxA = 1; for (let i = 0; i < flow.length; i++) if (flow[i] > maxA) maxA = flow[i];
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const i = y * N + x;
+    const xl = x > 0 ? i - 1 : i, xr = x < N - 1 ? i + 1 : i, yu = y > 0 ? i - N : i, yd = y < N - 1 ? i + N : i;
+    let nx = (Z(xl) - Z(xr)) / (xr - xl || 1), ny = (Z(yu) - Z(yd)) / ((yd - yu) / N || 1), nz = 1;
+    const nl = Math.hypot(nx, ny, nz); nx /= nl; ny /= nl; nz /= nl;
+    // Horizon-based ambient occlusion over 8 directions.
+    let occ = 0;
+    for (let k = 0; k < 8; k++) {
+      const a = k * Math.PI / 4, dx = Math.cos(a), dy = Math.sin(a); let best = 0;
+      for (let t = 2; t <= 18; t *= 1.6) {
+        const sx = Math.round(x + dx * t), sy = Math.round(y + dy * t);
+        if (sx < 0 || sy < 0 || sx >= N || sy >= N) break;
+        const e = (Z(sy * N + sx) - Z(i)) / t; if (e > best) best = e;
+      }
+      occ += Math.atan(best) / (Math.PI / 2);
+    }
+    const ao = 1 - occ / 8 * 1.4;
+    const slope = 1 - nz, e = h[i];
+    const lam = Math.max(0, nx * s[0] + ny * s[1] + nz * s[2]) * shadow[i];
+    let c;
+    if (mode === 'height') {
+      c = lerp3([40, 70, 120], [240, 220, 170], e);
+    } else {
+      // Materials: valley sediment -> grass -> forest -> rock -> snow.
+      const grass = [104, 118, 70], forest = [58, 80, 52], rock = [118, 106, 94], scree = [150, 138, 120], snow = [238, 242, 248], silt = [168, 150, 112];
+      c = lerp3(grass, forest, clamp01((e - 0.12) * 4));
+      c = lerp3(silt, c, clamp01(slope * 30 + (e - 0.03) * 25));
+      c = lerp3(c, lerp3(rock, scree, clamp01(e * 1.4 - 0.4)), clamp01((slope - 0.22) * 6 + (e - 0.55) * 2.5));
+      const snowAmt = clamp01((e - 0.5) * 6 - slope * 3.5);
+      c = lerp3(c, snow, snowAmt);
+      // Rivers: drainage area above a threshold, width ~ log(area).
+      const A = flow[i], wet = clamp01((Math.log(A) - Math.log(250)) / 1.3);
+      const water = mode === 'flow' ? clamp01(Math.log(A) / Math.log(maxA) * 1.6 - 0.35) : wet * (1 - snowAmt);
+      if (mode === 'flow') c = lerp3([c[0] * .35, c[1] * .35, c[2] * .35], [90, 190, 255], water);
+      else c = lerp3(c, [44, 104, 160], Math.sqrt(water));
+    }
+    const light = (mode === 'height' ? 0.55 : 0.1) + 1.15 * lam;
+    const amb = ao * (mode === 'height' ? 0.5 : 0.75);
+    col[3 * i] = c[0] * (light * 0.85 + amb * 0.35) * (mode === 'terrain' ? 1.02 : 1);
+    col[3 * i + 1] = c[1] * (light * 0.86 + amb * 0.38);
+    col[3 * i + 2] = c[2] * (light * 0.82 + amb * 0.48);
+  }
+  color = col;
+  // Minimap (top-down).
+  const md = miniImg.data;
+  for (let i = 0; i < N * N; i++) { md[4 * i] = col[3 * i]; md[4 * i + 1] = col[3 * i + 1]; md[4 * i + 2] = col[3 * i + 2]; md[4 * i + 3] = 255; }
+  mini.putImageData(miniImg, 0, 0);
+}
+
+// ------------------------------------------------------------------ voxel-space renderer
+/**
+ * Front-to-back "voxel space" heightfield renderer: march depth slices away
+ * from the camera; each slice is a line across the map that is projected to a
+ * row of screen columns; a per-column y-buffer keeps only what is still visible.
+ * Bilinear colour/height sampling and depth fog.
+ */
+function render() {
+  if (!h) return;
+  const vex = +$('vex').value;
+  const sky0 = [104, 140, 186], sky1 = [214, 222, 228];
+  for (let y = 0; y < H; y++) {
+    const t = y / H, r = mix(sky0[0], sky1[0], t), g = mix(sky0[1], sky1[1], t), b = mix(sky0[2], sky1[2], t);
+    const v = 0xff000000 | (b << 16) | (g << 8) | r;
+    px.fill(v, y * W, (y + 1) * W);
+  }
+  const R = N * 1.45 * cam.dist;
+  const cx = N / 2 + Math.cos(cam.yaw) * R, cy = N / 2 + Math.sin(cam.yaw) * R;
+  const camH = vex * 0.9 + R * Math.tan(cam.pitch) * 0.62;
+  const fx = -Math.cos(cam.yaw), fy = -Math.sin(cam.yaw), rx = -fy, ry = fx;
+  const focal = W * 0.98, horizon = H * 0.02;
+  const ybuf = new Float32Array(W).fill(H), first = new Uint8Array(W).fill(1), side = new Uint8Array(W);
+  const baseDepth = vex * 0.28;
+  const far = R + N * 0.9, fog = sky1;
+  const cosP = 1;
+  for (let z = 2, dz = 0.25; z < far; z += dz, dz += 0.0035) {
+    const half = z * (W / 2) / focal;
+    const lx = cx + fx * z - rx * half, ly = cy + fy * z - ry * half;
+    const sx = rx * 2 * half / W, sy = ry * 2 * half / W;
+    const fogT = clamp01((z - R * 0.6) / (far - R * 0.4)) * 0.85;
+    const inv = focal / z * cosP;
+    let mx = lx, my = ly;
+    for (let i = 0; i < W; i++, mx += sx, my += sy) {
+      if (mx < 0 || my < 0 || mx >= N - 1 || my >= N - 1) continue;
+      if (first[i]) side[i] = (Math.min(mx, N - 1 - mx) < Math.min(my, N - 1 - my)) ^ (Math.abs(fx) > Math.abs(fy)) ? 1 : 0;
+      const ix = mx | 0, iy = my | 0, u = mx - ix, v = my - iy, k = iy * N + ix;
+      const w00 = (1 - u) * (1 - v), w10 = u * (1 - v), w01 = (1 - u) * v, w11 = u * v;
+      const hh = (h[k] * w00 + h[k + 1] * w10 + h[k + N] * w01 + h[k + N + 1] * w11) * vex;
+      const sy2 = (camH - hh) * inv + horizon;
+      if (sy2 >= ybuf[i]) continue;
+      const k3 = 3 * k, k3b = 3 * (k + N);
+      let r = color[k3] * w00 + color[k3 + 3] * w10 + color[k3b] * w01 + color[k3b + 3] * w11;
+      let g = color[k3 + 1] * w00 + color[k3 + 4] * w10 + color[k3b + 1] * w01 + color[k3b + 4] * w11;
+      let b = color[k3 + 2] * w00 + color[k3 + 5] * w10 + color[k3b + 2] * w01 + color[k3b + 5] * w11;
+      r = mix(r, fog[0], fogT); g = mix(g, fog[1], fogT); b = mix(b, fog[2], fogT);
+      const val = 0xff000000 | ((b & 255) << 16) | ((g & 255) << 8) | (r & 255);
+      const top = Math.max(0, sy2 | 0);
+      if (first[i]) {
+        // First hit in this column is a map edge: draw the block's side as a
+        // rock cross-section down to the base instead of smearing to the floor.
+        first[i] = 0;
+        const yb = Math.min(H, ((camH + baseDepth) * inv + horizon) | 0);
+        const surf = Math.min(yb, top + 2);
+        for (let y = top; y < surf; y++) px[y * W + i] = val;
+        for (let y = surf; y < yb; y++) {
+          const d = (y - sy2) / (yb - sy2 + 1e-9);                // 0 at surface, 1 at base
+          const band = 0.86 + 0.14 * Math.sin((hh / vex - d * 0.35) * 70); // strata
+          const sh = (1 - d * 0.55) * band * (side[i] ? 0.78 : 1);
+          const cr = mix(122 * sh, fog[0], fogT), cg = mix(98 * sh, fog[1], fogT), cb = mix(78 * sh, fog[2], fogT);
+          px[y * W + i] = 0xff000000 | ((cb & 255) << 16) | ((cg & 255) << 8) | (cr & 255);
+        }
+        ybuf[i] = top;
+        continue;
+      }
+      for (let y = top; y < ybuf[i]; y++) px[y * W + i] = val;
+      ybuf[i] = top;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+function refresh() { shade(); render(); }
+
+// ------------------------------------------------------------------ simulation driver
+function stats(a) {
+  const rows = [
+    ['Closed depressions (pits)', a.pits],
+    ['Largest basin (cells)', a.maxArea.toLocaleString()],
+    ['Hack exponent h  (L ∝ Aʰ)', a.hack.toFixed(3)],
+    ['Concavity θ  (S ∝ A⁻θ)', a.concavity.toFixed(3)],
+    ['Slope–area fit R²', a.flintR2.toFixed(3)],
+  ];
+  $('stats').innerHTML = rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('');
+}
+
+function grow() {
+  const id = ++job, seed = +$('seed').value | 0;
+  final = false;
+  document.querySelectorAll('#stagebar i').forEach(e => e.style.width = '0');
+  const it = Terrain.pipeline(N, seed, { spSteps: +$('sp').value, droplets: Math.round(N * N * +$('rain').value), upliftContrast: +$('uc').value });
+  let last = 0;
+  function tick() {
+    if (id !== job) return;
+    const t0 = performance.now();
+    let s;
+    do { s = it.next(); } while (!s.done && performance.now() - t0 < 30);
+    if (s.done) return;
+    const st = s.value;
+    const order = ['noise', 'tectonics', 'rain', 'done'];
+    order.forEach((name, k) => {
+      const el = document.querySelector(`#stagebar [data-s=${name}] i`);
+      const idx = order.indexOf(st.stage);
+      el.style.width = (k < idx ? 100 : k === idx ? st.progress * 100 : 0) + '%';
+    });
+    // Preview: show the evolving surface (normalised copy, cheap flow proxy).
+    h = st.stage === 'tectonics' ? normCopy(st.h) : st.h;
+    if (st.stage === 'done') {
+      const a = Terrain.analyse(st.h, N);
+      flow = a.area; stats(a); final = true; refresh();
+      window.__orogeny = { seed, hash: Terrain.hash(st.h), pits: a.pits, hack: a.hack, concavity: a.concavity };
+      document.body.dataset.ready = '1';
+      return;
+    }
+    if (performance.now() - last > 120) { flow = st.sp ? st.sp.area : (flow && flow.length === N * N ? flow : new Float64Array(N * N).fill(1)); refresh(); last = performance.now(); }
+    requestAnimationFrame(tick);
+  }
+  delete document.body.dataset.ready;
+  requestAnimationFrame(tick);
+}
+function normCopy(src) { const c = Float64Array.from(src); Terrain.normalise(c); return c; }
+
+// ------------------------------------------------------------------ UI
+$('go').onclick = grow;
+$('rand').onclick = () => { $('seed').value = (Math.random() * 1e6) | 0; grow(); };
+['sun', 'elev', 'vex'].forEach(id => $(id).addEventListener('input', () => h && refresh()));
+document.querySelectorAll('#mode button').forEach(b => b.onclick = () => {
+  mode = b.dataset.m; document.querySelectorAll('#mode button').forEach(x => x.classList.toggle('on', x === b)); h && refresh();
+});
+let drag = null;
+cv.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY, yaw: cam.yaw, pitch: cam.pitch }; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => {
+  if (!drag) return;
+  cam.yaw = drag.yaw - (e.clientX - drag.x) * 0.006;
+  cam.pitch = Math.max(0.15, Math.min(1.1, drag.pitch + (e.clientY - drag.y) * 0.004));
+  render();
+});
+cv.addEventListener('pointerup', () => drag = null);
+cv.addEventListener('wheel', e => { e.preventDefault(); cam.dist = Math.max(0.55, Math.min(1.8, cam.dist * (1 + Math.sign(e.deltaY) * 0.08))); render(); }, { passive: false });
+const q = new URLSearchParams(location.search);
+if (q.has('seed')) $('seed').value = q.get('seed');
+if (q.has('yaw')) cam.yaw = +q.get('yaw');
+if (q.has('mode')) document.querySelector(`#mode [data-m=${q.get('mode')}]`).click();
+grow();
+</script>
+</body>
+</html>
