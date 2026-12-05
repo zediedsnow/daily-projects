@@ -1,0 +1,4 @@
+libmallard.so
+stress
+bench
+*.o
