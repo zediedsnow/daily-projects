@@ -1,0 +1,9 @@
+{
+  "name": "quire-differential-fuzz",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "commonmark": "0.31.2",
+    "markdown-it": "^14.1.0"
+  }
+}
