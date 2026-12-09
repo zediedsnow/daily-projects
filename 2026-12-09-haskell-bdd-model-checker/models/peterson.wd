@@ -1,0 +1,23 @@
+-- Peterson's mutual exclusion algorithm for two processes.
+-- Each process announces interest, gives the other priority, then waits.
+
+var flag[0..1] : bool = false
+var turn       : 0..1
+var pc[0..1]   : {idle, setturn, wait, crit} = idle
+
+rule think(i : 0..1)   when pc[i] = idle    do skip       -- stay outside as long as you like
+rule work(i : 0..1)    when pc[i] = crit    do skip       -- critical sections take time
+rule request(i : 0..1) when pc[i] = idle    do flag[i] := true, pc[i] := setturn
+rule yield(i : 0..1)   when pc[i] = setturn do turn := 1 - i,   pc[i] := wait
+rule enter(i : 0..1)   when pc[i] = wait & (!flag[1 - i] | turn = i) do pc[i] := crit
+rule leave(i : 0..1)   when pc[i] = crit    do flag[i] := false, pc[i] := idle
+
+-- weak fairness for every step except "request": a process may stay idle forever
+fair yield, enter, leave
+
+spec mutex      : AG !(pc[0] = crit & pc[1] = crit)
+spec no_deadlock: AG !deadlock
+spec live0      : AG (pc[0] = wait -> AF pc[0] = crit)
+spec live1      : AG (pc[1] = setturn -> AF pc[1] = crit)
+spec can_enter  : EF (pc[0] = crit & EX pc[1] = setturn)
+spec reversible : AG EF (pc[0] = idle & pc[1] = idle)

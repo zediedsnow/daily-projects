@@ -1,0 +1,16 @@
+-- Towers of Hanoi as a reachability question. peg[i] is where disk i
+-- (0 = smallest) sits. The shortest witness the checker finds is the
+-- optimal 2^N - 1 move solution.
+
+const N = 10
+var peg[0..N-1] : 0..2 = 0
+
+-- disk i may move to peg p when no smaller disk is on top of it or on p
+rule move(i : 0..N-1, p : 0..2)
+  when peg[i] != p & forall j : 0..i-1 . (peg[j] != peg[i] & peg[j] != p)
+  do peg[i] := p
+
+define solved = forall i : 0..N-1 . peg[i] = 2
+
+spec solvable : EF solved
+spec undoable : AG EF forall i : 0..N-1 . peg[i] = 0

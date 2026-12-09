@@ -1,0 +1,12 @@
+-- A "lock" that looks at the flag and grabs it in two separate steps.
+-- Both processes can see it free before either takes it.
+
+var locked   : bool = false
+var pc[0..1] : {idle, check, crit} = idle
+
+rule look(i : 0..1)    when pc[i] = idle & !locked do pc[i] := check
+rule grab(i : 0..1)    when pc[i] = check          do locked := true,  pc[i] := crit
+rule release(i : 0..1) when pc[i] = crit           do locked := false, pc[i] := idle
+
+spec mutex       : AG !(pc[0] = crit & pc[1] = crit)
+spec no_deadlock : AG !deadlock

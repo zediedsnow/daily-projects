@@ -1,0 +1,18 @@
+-- Farmer, wolf, goat and cabbage. The boat holds the farmer and at most one
+-- passenger; the goat may not be left alone with the wolf or the cabbage.
+
+var farmer  : {west, east} = west
+var wolf    : {west, east} = west
+var goat    : {west, east} = west
+var cabbage : {west, east} = west
+
+rule cross_alone   do farmer := 1 - farmer
+rule take_wolf     when wolf = farmer    do farmer := 1 - farmer, wolf := 1 - wolf
+rule take_goat     when goat = farmer    do farmer := 1 - farmer, goat := 1 - goat
+rule take_cabbage  when cabbage = farmer do farmer := 1 - farmer, cabbage := 1 - cabbage
+
+define safe = !(goat = wolf & farmer != goat) & !(goat = cabbage & farmer != goat)
+define done = farmer = east & wolf = east & goat = east & cabbage = east
+
+spec crossing : E[safe U done]
+spec goat_first : AX (safe -> goat = east)   -- every safe first move takes the goat

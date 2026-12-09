@@ -1,0 +1,26 @@
+-- Dining philosophers with the classic fix: the last philosopher picks up
+-- the right fork first, which breaks the circular wait.
+
+const N = 5
+var fork[0..N-1] : bool = false
+var ph[0..N-1]   : {thinking, hungry, one, eating} = thinking
+
+rule hungry(i : 0..N-1) when ph[i] = thinking do ph[i] := hungry
+rule first(i : 0..N-1)
+  when ph[i] = hungry & !fork[if i = N - 1 then 0 else i]
+  do fork[if i = N - 1 then 0 else i] := true, ph[i] := one
+rule second(i : 0..N-1)
+  when ph[i] = one & !fork[if i = N - 1 then i else i + 1]
+  do fork[if i = N - 1 then i else i + 1] := true, ph[i] := eating
+rule done(i : 0..N-1) when ph[i] = eating
+  do fork[i] := false, fork[(i + 1) % N] := false, ph[i] := thinking
+
+fair first, second, done
+
+
+spec no_deadlock : AG !deadlock
+spec exclusive   : AG forall i : 0..N-1 . !(ph[i] = eating & ph[(i + 1) % N] = eating)
+-- Fails: weak fairness only helps a step that stays enabled, and philosopher
+-- 1 can keep grabbing fork 1 each time it is released.
+spec fed0        : AG (ph[0] = hungry -> AF ph[0] = eating)
+spec two_eat     : EF (ph[0] = eating & ph[2] = eating)
