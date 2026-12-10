@@ -1,0 +1,8 @@
+*.log
+*.dvi
+/tmp/
+/darwin.pdf
+/ragged.pdf
+/greedy.pdf
+words.txt
+.DS_Store

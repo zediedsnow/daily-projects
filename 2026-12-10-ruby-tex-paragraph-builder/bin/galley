@@ -1,0 +1,77 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# galley: typeset a plain-TeX-subset text file with TeX's paragraph builder
+# and write a PDF (and/or TeX's diagnostics).
+
+require 'optparse'
+require_relative '../lib/galley'
+
+opts = { out: nil, set: {}, greedy: false, trace: false, showbox: false, vsize: '8.9in' }
+parser = OptionParser.new do |o|
+  o.banner = 'usage: galley [options] FILE.tex'
+  o.on('-o', '--output FILE', 'write a PDF') { |v| opts[:out] = v }
+  o.on('--hsize DIM', 'line width (default 6.5in)') { |v| opts[:set][:hsize] = v }
+  o.on('--vsize DIM', 'text height per page (default 8.9in)') { |v| opts[:vsize] = v }
+  o.on('--set NAME=VALUE', 'any paragraph parameter, e.g. tolerance=500, ' \
+                           'right_skip="0pt plus 30pt", looseness=1') do |v|
+    k, val = v.split('=', 2)
+    opts[:set][k.to_sym] = val
+  end
+  o.on('--greedy', 'break lines first-fit instead of Knuth-Plass') { opts[:greedy] = true }
+  o.on('--trace', 'print TeX\'s \\tracingparagraphs=1 log') { opts[:trace] = true }
+  o.on('--showbox', 'print TeX\'s \\showbox dump of the result') { opts[:showbox] = true }
+end
+parser.parse!
+abort(parser.help) if ARGV.size != 1
+
+src = File.read(ARGV[0])
+params = Galley::Params.new
+opts[:set].each { |k, v| params.set(k, v) }
+params.tracing_paragraphs = 1 if opts[:trace]
+ts = Galley::Typesetter.new
+log = Galley::Log.new
+box, log, results = ts.vbox(src, params, log: log, greedy: opts[:greedy])
+if opts[:showbox]
+  log.print_nl('> \\box0=')
+  log.show_box(box)
+end
+print log.to_s if opts[:trace] || opts[:showbox]
+
+lines = results.sum { |r, _| r.lines.size }
+bad = results.flat_map { |r, _| r.lines.map { |l| Galley.line_badness(l) } }
+warn format('%d paragraph(s), %d lines, mean badness %.1f, %d lines with badness > 100',
+            results.size, lines, bad.sum.to_f / [bad.size, 1].max, bad.count { |b| b > 100 })
+
+if opts[:out]
+  margin = 72.0
+  vsize = Galley::Arith.dimen(opts[:vsize]) / 65_536.0 * Galley::PDF::PT
+  pdf = Galley::PDF.new(page_width: box.width / 65_536.0 * Galley::PDF::PT + 2 * margin,
+                        page_height: vsize + 2 * margin)
+  rm = ts.fonts['rm']
+  # paginate: walk the vbox, starting a new page when a line would not fit
+  y = nil
+  page = 0
+  p = box.list
+  while p
+    case p
+    when Galley::BoxNode
+      h = pdf.u(p.height)
+      if y.nil? || y - h < margin
+        page += 1
+        pdf.new_page
+        num = page.to_s
+        pdf.text(num, rm, (pdf.instance_variable_get(:@w) - pdf.width_of(num, rm)) / 2, margin / 2)
+        y = margin + vsize
+      end
+      y -= h
+      pdf.box(p, margin + pdf.u(p.shift), y)
+      y -= pdf.u(p.depth)
+    when Galley::GlueNode
+      y -= pdf.u(p.spec.width) if y
+    end
+    p = p.link
+  end
+  File.binwrite(opts[:out], pdf.render)
+  warn "wrote #{opts[:out]} (#{page} page#{page == 1 ? '' : 's'})"
+end
