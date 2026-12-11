@@ -1,0 +1,6 @@
+birch
+birch-asan
+*.o
+gmon.out
+tests/fail-*.bin
+tests/crash-*.bz2
