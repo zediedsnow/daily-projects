@@ -1,0 +1,14 @@
+BJT differential pair: DC transfer curve
+vcc vcc 0 10
+vee vee 0 -10
+vin inp 0 0
+vref inn 0 0
+q1 c1 inp e qn
+q2 c2 inn e qn
+rc1 vcc c1 10k
+rc2 vcc c2 10k
+iee e vee 1m
+.model qn npn is=1e-15 bf=200 vaf=100
+.dc vin -0.2 0.2 0.002
+.print dc v(c1) v(c2)
+.end

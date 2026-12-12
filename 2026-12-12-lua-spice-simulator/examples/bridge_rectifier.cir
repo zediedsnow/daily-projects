@@ -1,0 +1,14 @@
+Full-wave bridge rectifier with reservoir capacitor
+v1 a b sin(0 10 50)
+r0 b 0 1meg
+d1 a pos d1n4004
+d2 b pos d1n4004
+d3 neg a d1n4004
+d4 neg b d1n4004
+c1 pos neg 100u
+rl pos neg 1k
+rn neg 0 1meg
+.model d1n4004 d is=18.8n n=2 rs=0.04 cjo=30p m=0.333 vj=0.6 tt=4.32u bv=400 ibv=5u
+.tran 20u 60m
+.print tran v(a,b) v(pos,neg)
+.end

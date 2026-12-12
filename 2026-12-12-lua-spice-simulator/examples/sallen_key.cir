@@ -1,0 +1,24 @@
+4th-order Butterworth low-pass (two Sallen-Key stages, 1 kHz)
+* op-amp macro model: 100 dB gain, 10 Hz dominant pole, 10 MHz GBW
+.subckt opamp inp inn out
+rin inp inn 10meg
+g1 0 p inp inn 1m
+rp p 0 100meg
+cp p 0 159.2p
+e1 out 0 p 0 1
+.ends
+vin in 0 dc 0 ac 1
+* stage 1: Q = 0.5412     stage 2: Q = 1.3066   (equal R = 10k)
+r1 in a 10k
+r2 a b 10k
+c1 a o1 17.226n
+c2 b 0 14.703n
+x1 b o1 o1 opamp
+r3 o1 c 10k
+r4 c d 10k
+c3 c out 41.587n
+c4 d 0 6.0905n
+x2 d out out opamp
+.ac dec 40 10 100k
+.print ac vdb(out)
+.end
