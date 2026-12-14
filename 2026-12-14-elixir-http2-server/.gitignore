@@ -1,0 +1,7 @@
+/_build/
+/deps/
+/cover/
+*.beam
+erl_crash.dump
+/tools/__pycache__/
+/tools/out/
