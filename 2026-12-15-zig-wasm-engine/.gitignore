@@ -1,0 +1,6 @@
+zig-out/
+.zig-cache/
+fuzz-failures/
+__pycache__/
+tools/node_modules/
+tools/package*.json
