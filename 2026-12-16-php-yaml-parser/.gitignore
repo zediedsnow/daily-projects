@@ -1,0 +1,8 @@
+# downloaded by tests/fetch-suite.sh
+tests/yaml-test-suite/
+# created by tests/oracle/setup.sh
+tests/oracle/node_modules/
+tests/oracle/package.json
+tests/oracle/package-lock.json
+tests/oracle/te.js
+*.log

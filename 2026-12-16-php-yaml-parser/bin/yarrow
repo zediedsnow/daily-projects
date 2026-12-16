@@ -1,0 +1,70 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+require __DIR__ . '/../src/autoload.php';
+
+use Yarrow\{Dumper, Loader, LoadError, Parser, ParseError};
+
+const USAGE = <<<TXT
+yarrow - a YAML 1.2 parser that follows the spec grammar
+
+usage: yarrow <command> [file ...]     (no file, or "-": read stdin)
+
+  check    validate; print errors with line, column and the offending line
+  events   print the event stream (yaml-test-suite format)
+  json     convert to JSON, one line per document
+  fmt      re-emit as normalised YAML (block style, minimal quoting)
+  from-json  convert JSON on input to YAML
+
+TXT;
+
+$cmd = $argv[1] ?? '';
+$files = array_slice($argv, 2) ?: ['-'];
+if (!in_array($cmd, ['check', 'events', 'json', 'fmt', 'from-json'], true)) {
+    fwrite(STDERR, USAGE);
+    exit(2);
+}
+$status = 0;
+foreach ($files as $file) {
+    $src = $file === '-' ? stream_get_contents(STDIN) : @file_get_contents($file);
+    $name = $file === '-' ? '<stdin>' : $file;
+    if ($src === false) {
+        fwrite(STDERR, "$name: cannot read\n");
+        $status = 2;
+        continue;
+    }
+    try {
+        switch ($cmd) {
+            case 'check':
+                $docs = (new Loader())->loadAll($src);
+                echo "$name: ok (" . count($docs) . ' document' . (count($docs) === 1 ? '' : 's') . ")\n";
+                break;
+            case 'events':
+                echo Parser::formatEvents((new Parser())->parse($src));
+                break;
+            case 'json':
+                foreach ((new Loader(true))->loadAll($src) as $doc) {
+                    echo json_encode($doc, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION
+                        | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR), "\n";
+                }
+                break;
+            case 'fmt':
+                echo (new Dumper())->dumpAll((new Loader(true))->loadAll($src));
+                break;
+            case 'from-json':
+                echo (new Dumper())->dump(json_decode($src, false, 512, JSON_THROW_ON_ERROR));
+                break;
+        }
+    } catch (ParseError $e) {
+        $status = 1;
+        $lines = preg_split('/\r\n|\r|\n/', $src);
+        $line = $lines[$e->yamlLine - 1] ?? '';
+        $msg = preg_replace('/ at line \d+, column \d+$/', '', $e->getMessage());
+        fwrite(STDERR, "$name:{$e->yamlLine}:{$e->yamlColumn}: $msg\n  " . $line . "\n  "
+            . str_repeat(' ', max(0, $e->yamlColumn - 1)) . "^\n");
+    } catch (LoadError | JsonException $e) {
+        $status = 1;
+        fwrite(STDERR, "$name: {$e->getMessage()}\n");
+    }
+}
+exit($status);

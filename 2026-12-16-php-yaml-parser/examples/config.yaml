@@ -1,0 +1,28 @@
+%YAML 1.2
+---
+# A deployment description that exercises the corners of YAML 1.2
+service: &base
+  name: yarrow-demo
+  replicas: 3
+  ratio: 0.75
+  enabled: yes          # a string in YAML 1.2 (only true/false are booleans)
+  octal: 0o755
+  hex: 0xFF
+  nothing: ~
+  ports: [8080, 8443]
+  labels: {tier: web, "app.kubernetes.io/name": demo}
+staging:
+  <<: *base             # no merge keys in 1.2: this is just a key named "<<"
+  replicas: 1
+script: |
+  #!/bin/sh
+  echo "hello"
+summary: >
+  Folded text turns single
+  line breaks into spaces,
+
+  but keeps blank lines.
+? [complex, key]
+: flow sequences can be keys
+quoted: "tab:\t unicode:é emoji:\U0001F600"
+...
