@@ -1,0 +1,6 @@
+argand.jar
+argand
+*.class
+META-INF/
+__pycache__/
+*.log
