@@ -1,0 +1,5 @@
+bin/
+obj/
+*.swp
+tests/out/
+tests/__pycache__/

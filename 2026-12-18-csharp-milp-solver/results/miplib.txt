@@ -1,0 +1,37 @@
+model        status            pivot objective        HiGHS objective  rel.diff  cert  pivot s  HiGHS s
+10teams      time_limit                    nan                    924   0.0e+00    NO   60.016    2.915 <-- MISMATCH optimal
+air03        optimal                    340160                 340160   0.0e+00   yes    0.779    2.187 
+bell3a       optimal                878430.316             878430.316   3.7e-13   yes   21.526    0.251 
+bell5        time_limit          8966818.15458          8966406.49152   0.0e+00   yes   60.008    0.323 <-- MISMATCH optimal
+blend2       optimal                  7.598985               7.598985   0.0e+00   yes   16.276    1.922 
+dcmulti      optimal                    188182                 188182   0.0e+00   yes    3.836    0.929 
+egout        optimal                  568.1007               568.1007   2.0e-16   yes    0.095    0.009 
+enigma       optimal                         0                      0   0.0e+00   yes    0.416    0.140 
+fiber        time_limit              634517.83              405935.18   0.0e+00   yes   60.067    0.952 <-- MISMATCH optimal
+fixnet6      time_limit                    nan                   3983   0.0e+00    NO   60.001    2.530 <-- MISMATCH optimal
+flugpl       optimal                   1201500                1201500   0.0e+00   yes    0.043    0.063 
+gen          optimal             112313.362718          112313.362718   0.0e+00   yes   30.487    0.023 
+gt2          optimal                     21166                  21166   0.0e+00   yes    4.221    0.046 
+khb05250     optimal                 106940226              106940226   0.0e+00   yes    0.228    0.182 
+lseu         optimal                      1120                   1120   0.0e+00   yes    0.709    0.131 
+mas76        time_limit           40005.054142          40005.0541402   0.0e+00   yes   60.019   60.040 <-- MISMATCH time limit reached
+misc03       optimal                      3360                   3360   2.7e-16   yes    1.070    0.380 
+misc06       optimal             12850.8607374          12850.8607374   1.4e-16   yes    3.554    0.140 
+misc07       optimal                      2810                   2810   0.0e+00   yes   46.708   18.379 
+mod008       optimal                       307                    307   1.6e-14   yes    3.024    0.789 
+noswot       time_limit                    -41                    -41   0.0e+00   yes   60.003   30.163 <-- MISMATCH optimal
+p0033        optimal                      3089                   3089   0.0e+00   yes    0.022    0.017 
+p0201        optimal                      7615                   7615   0.0e+00   yes    2.117    0.871 
+p0282        optimal                    258411                 258411   0.0e+00   yes    2.270    0.164 
+p0548        optimal                      8691                   8691   0.0e+00   yes   31.208    0.066 
+pk1          optimal                        11                     11   0.0e+00   yes   55.170   60.024 <-- MISMATCH time limit reached
+qiu          time_limit              116.71757         -132.873136948   0.0e+00   yes   60.653   60.008 <-- MISMATCH time limit reached
+qnet1        optimal              16029.692681           16029.692681   1.0e-15   yes   31.649    0.597 
+rgn          optimal               82.19999924            82.19999924   1.9e-14   yes    0.353    0.203 
+rout         time_limit                 1117.6                1077.56   0.0e+00   yes   60.040   27.081 <-- MISMATCH optimal
+stein27      optimal                        18                     18   0.0e+00   yes    1.390    0.209 
+stein45      time_limit                     30                     30   0.0e+00   yes   60.003   13.038 <-- MISMATCH optimal
+vpm1         optimal                        20                     20   0.0e+00   yes    2.575    0.013 
+vpm2         time_limit                  14.75                  13.75   0.0e+00   yes   60.005    1.495 <-- MISMATCH optimal
+
+23/34 agree with HiGHS, 32/34 exact certificates verified, total time pivot 860.5s, HiGHS 286.3s

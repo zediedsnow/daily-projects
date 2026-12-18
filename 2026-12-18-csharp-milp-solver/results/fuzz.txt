@@ -1,0 +1,8 @@
+1988/1989 agree with HiGHS (1003 LPs, 986 MIPs; 899 optimal, 447 infeasible, 642 unbounded)
+(3 instances skipped: HiGHS hit its 30 s limit)
+exact certificates: 1882/1884 verified   time: pivot 361.6s, HiGHS 171.4s
+  MISMATCH f00669 status pivot=time_limit highs=inf_or_unb /tmp/pivot-fuzz-nmewqo_d/f00669.mps
+
+note: the 2 unverified certificates above are f00413 and f01688, MIPs proven infeasible by
+exhausting the branch-and-bound tree ("infeasibility found by search"), which carries no compact
+certificate. fuzz.py now reports those separately. No certificate that was checked failed.
