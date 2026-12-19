@@ -1,0 +1,31 @@
+grammars: 3000 (seed 11)
+  automata                         13940
+  automata identical               13110
+  both rejected                    1060
+  cyclic grammars (no trace test)  795
+  states                           363467
+  sr conflicts                     202570
+  rr conflicts                     196157
+  sentences                        106808
+  traces identical                 106199
+  accepted                         49749
+  rejected                         56375
+  stack overflows (both)           684
+  reductions                       281813
+  LR(1) automata vs textbook       2788
+  LR(1) identical to textbook      2788
+  bison canonical-lr not canonical 830
+    ... with no unresolved conflicts 27
+    ... on grammars that are LR(1) (no conflicts) 16
+    ... in grammars with useless rules 830
+    ... re-run without them        628
+    ... cured by deleting the useless rules 628
+  canonical traces differing       609
+  valid sentences only bison rejects 346
+  mismatches                       0
+  e.g. g329: conflict-free: lathe 8 states, bison 11
+  e.g. g329: conflict-free: lathe 8 states, bison 11
+  e.g. g518: conflict-free: lathe 10 states, bison 14
+  e.g. g29: 'T2 T0 T1 T0 T2 ^ T0 T0 T5 T1 T5 ; ; T5 ^'  lathe: 7 7 19 15 12 13 13 7 19 15 7 12 13 1 ACC | bison: 7 1 11 7 7 7 ERR 12
+  e.g. g81: 'T4 T4 ; T4 T3 T3 T3 T3 T3'  lathe: m1 3 2 2 2 2 2 7 1 ACC | bison: m1 3 2 2 2 2 ERR 10
+  e.g. g82: 'T5 T1 T4 T4 T1 T2 T4 T1 T2 T4'  lathe: 6 6 16 23 23 22 22 1 ACC | bison: 6 ERR 4

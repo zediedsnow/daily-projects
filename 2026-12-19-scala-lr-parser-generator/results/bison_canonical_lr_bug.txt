@@ -1,0 +1,8 @@
+bison canonical-lr  AD:accepted C:accepted AC:REJECTED AAC:REJECTED
+bison ielr          AD:accepted C:accepted AC:accepted AAC:accepted
+bison lalr          AD:accepted C:accepted AC:accepted AAC:accepted
+lathe canonical-lr  AD:accepted C:accepted AC:accepted AAC:accepted
+lathe lalr          AD:accepted C:accepted AC:accepted AAC:accepted
+bison's canonical-lr state for 'n: C .' after 'A':
+       3 n: C .  [$end]
+       3 n: C .  []

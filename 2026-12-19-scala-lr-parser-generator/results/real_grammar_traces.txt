@@ -1,0 +1,8 @@
+c11.y : 2000/2000 traces identical to Bison's parser (1143 accepted, 193357 reductions)
+jsonpath.y : 2000/2000 traces identical to Bison's parser (1427 accepted, 72486 reductions)
+plpgsql.y : 2000/2000 traces identical to Bison's parser (1125 accepted, 43798 reductions)
+php.y : 2000/2000 traces identical to Bison's parser (1369 accepted, 23686 reductions)
+pg_gram.y : 2000/2000 traces identical to Bison's parser (665 accepted, 62470 reductions)
+mysql.y : 2000/2000 traces identical to Bison's parser (1106 accepted, 203546 reductions)
+c11.y --lr=canonical-lr: 1000/1000 traces identical to Bison's parser (564 accepted, 96622 reductions)
+php.y --lr=canonical-lr: 1000/1000 traces identical to Bison's parser (671 accepted, 11634 reductions)

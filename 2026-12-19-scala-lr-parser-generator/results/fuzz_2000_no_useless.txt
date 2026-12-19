@@ -1,0 +1,25 @@
+grammars: 2000 (seed 12, no useless rules)
+  automata                         10000
+  automata identical               10000
+  both rejected                    0
+  cyclic grammars (no trace test)  567
+  states                           356869
+  sr conflicts                     223764
+  rr conflicts                     226747
+  sentences                        74516
+  traces identical                 74516
+  accepted                         31768
+  rejected                         42031
+  stack overflows (both)           717
+  reductions                       233235
+  LR(1) automata vs textbook       2000
+  LR(1) identical to textbook      2000
+  bison canonical-lr not canonical 0
+    ... with no unresolved conflicts 0
+    ... on grammars that are LR(1) (no conflicts) 0
+    ... in grammars with useless rules 0
+    ... re-run without them        0
+    ... cured by deleting the useless rules 0
+  canonical traces differing       0
+  valid sentences only bison rejects 0
+  mismatches                       0

@@ -1,0 +1,135 @@
+State 4 conflicts: 2 reduce/reduce
+
+Grammar
+
+    0 $accept: S $end
+    1 S: a A d
+    2  | b B d
+    3  | a B e
+    4  | b A e
+    5 A: c
+    6 B: c
+
+Conflicts
+
+  State 4, on d: reduce/reduce (Bison picks reduce A: c)
+    input:   a c • d
+    prefix:  a c • d
+    reduce:  A: c •   [rule 5]
+    reduce:  B: c •   [rule 6]
+    note:    LALR-only. Canonical LR(1) has no conflict here: it comes from merging states with the same core
+             LR(1) reduces A: c only after:  a c • d
+             LR(1) reduces B: c only after:  b c • d
+
+  State 4, on e: reduce/reduce (Bison picks reduce A: c)
+    input:   a c • e
+    prefix:  a c • e
+    reduce:  A: c •   [rule 5]
+    reduce:  B: c •   [rule 6]
+    note:    LALR-only. Canonical LR(1) has no conflict here: it comes from merging states with the same core
+             LR(1) reduces A: c only after:  b c • e
+             LR(1) reduces B: c only after:  a c • e
+
+State 0
+
+    0 $accept: • S $end
+    1 S: • a A d
+    2 S: • b B d
+    3 S: • a B e
+    4 S: • b A e
+
+    a            shift, and go to state 1
+    b            shift, and go to state 2
+    S            go to state 3
+
+State 1
+
+    1 S: a • A d
+    3 S: a • B e
+    5 A: • c
+    6 B: • c
+
+    c            shift, and go to state 4
+    A            go to state 5
+    B            go to state 6
+
+State 2
+
+    2 S: b • B d
+    4 S: b • A e
+    5 A: • c
+    6 B: • c
+
+    c            shift, and go to state 4
+    A            go to state 7
+    B            go to state 8
+
+State 3
+
+    0 $accept: S • $end
+
+    $end         shift, and go to state 9
+
+State 4
+
+    5 A: c •  [d, e]
+    6 B: c •  [d, e]
+
+    d            [reduce using rule 6 (B)]
+    e            [reduce using rule 6 (B)]
+    $default     reduce using rule 5 (A)
+
+State 5
+
+    1 S: a A • d
+
+    d            shift, and go to state 10
+
+State 6
+
+    3 S: a B • e
+
+    e            shift, and go to state 11
+
+State 7
+
+    4 S: b A • e
+
+    e            shift, and go to state 12
+
+State 8
+
+    2 S: b B • d
+
+    d            shift, and go to state 13
+
+State 9
+
+    0 $accept: S $end •
+
+    $default  accept
+
+State 10
+
+    1 S: a A d •
+
+    $default     reduce using rule 1 (S)
+
+State 11
+
+    3 S: a B e •
+
+    $default     reduce using rule 3 (S)
+
+State 12
+
+    4 S: b A e •
+
+    $default     reduce using rule 4 (S)
+
+State 13
+
+    2 S: b B d •
+
+    $default     reduce using rule 2 (S)
+

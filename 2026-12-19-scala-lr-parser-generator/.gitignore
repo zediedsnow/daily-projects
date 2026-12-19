@@ -1,0 +1,7 @@
+build/
+lathe.jar
+*.class
+.scala-build/
+.bsp/
+/Parser.scala
+__pycache__/
